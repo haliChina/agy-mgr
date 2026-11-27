@@ -1,0 +1,1418 @@
+#!/usr/bin/env python3
+"""agy-mgr (fixed) - Antigravity / agy 会话管理器
+
+修复点 (相对 Gemini 原版):
+  1. 项目名严格白名单校验 + 全程不用 shell 拼接, 堵命令注入
+  2. 前端不用 innerHTML 拼名字 / 不用行内 onclick, 堵 XSS / JS 注入
+  3. ThreadingHTTPServer, 打包/扫目录不再卡住整个面板
+  4. 每个项目独立分配 ttyd 端口, 打开 B 不再 pkill 掉 A 的终端
+  5. 删除改为移入回收站 (可恢复), 不再直接 shutil.rmtree
+  6. 依赖缺失 (tmux/ttyd/proot-distro) 明确报错, 不再返回打不开的链接
+  7. 统计跳过 .git / node_modules 等重目录, 历史文件只读前 64KB、只解析消息
+  8. POST 请求做 JSON / 长度校验, 退出时释放 wake-lock 并清理本进程拉起的 ttyd
+
+用法: agy-mgr [web|ls|new <名称>|rm <名称>|zip <名称>|trash|restore <回收站名>]
+环境变量: AGY_MGR_PORT (默认 8765), AGY_MGR_HOST (默认 127.0.0.1),
+  AGY_MGR_AUTO_OPEN=1 时启动后自动打开浏览器 (默认不自动打开)
+  AGY_MGR_AGY_CMD: 测试/自定义用, 覆盖 agy 可执行文件 (如指向假 agy 脚本)
+
+v2 运行页: Web 里选模型/档位/模式、输入提示, 用 agy -p --output-format stream-json
+  流式跑, 经 SSE 推给浏览器. 提示必须走 argv (agy -p 不读 stdin, 官方与第三方
+  实测均确认), stdin 强制 DEVNULL 否则会挂起. --print-timeout 只是建议值,
+  本程序另有外部超时 + 进程组 kill. 无头模式默认不自动放行工具权限,
+  纯文本能跑, 要读写文件/跑命令需在设置里放行或显式勾选“允许改动”
+  (此时强制 --sandbox).
+"""
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+UBUNTU_ROOT = os.path.join(PREFIX, "var/lib/proot-distro/installed-rootfs/ubuntu/root")
+PROJECTS_DIR = os.path.join(UBUNTU_ROOT, "projects")
+TRASH_DIR = os.path.join(PREFIX, ".local", "share", "agy-mgr-trash")
+SDCARD_DOWNLOAD = "/sdcard/Download"
+WEB_PORT = int(os.environ.get("AGY_MGR_PORT", "8765"))
+WEB_HOST = os.environ.get("AGY_MGR_HOST", "127.0.0.1")
+
+# 项目名白名单: 字母数字开头, 只允许字母/数字/._- , 长度 1-64
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SESSION_RE = re.compile(r"^agy-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_BODY = 1024 * 1024  # POST body 上限 1MB
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
+MAX_HISTORY_FILES = 100
+MAX_EXPORT_BYTES = 500 * 1024 * 1024
+# ---- v2 运行页 ----
+EFFORTS = ["", "low", "medium", "high", "xhigh", "max"]
+MODES = ["", "default", "plan", "accept-edits", "auto"]
+MAX_PROMPT_CHARS = 100000  # 单个 argv 参数约 128KB 上限, 留余量
+MAX_RUN_OUTPUT = 512 * 1024  # 服务端每作业最多存 512KB 输出, 超出记 dropped
+MAX_RUNS = 3  # 同时跑的作业上限
+RUN_TIMEOUT_DEFAULT = 300
+RUN_TIMEOUT_MAX = 900
+MODEL_RE = re.compile(r"^[^\x00-\x1f]{1,128}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+SESSION_CANDIDATES = [
+    os.path.join(UBUNTU_ROOT, ".antigravity/sessions"),
+    os.path.join(UBUNTU_ROOT, ".antigravity/conversations"),
+    os.path.join(UBUNTU_ROOT, ".antigravity/history"),
+    os.path.join(UBUNTU_ROOT, ".config/antigravity/sessions"),
+    os.path.join(UBUNTU_ROOT, ".config/antigravity/conversations"),
+    os.path.join(UBUNTU_ROOT, ".gemini/antigravity/conversations"),
+]
+
+
+def validate_name(name):
+    """严格校验项目名, 不合法直接抛错. 所有入口 (Web/CLI/终端) 都走这里."""
+    if not isinstance(name, str):
+        raise ValueError("项目名必须是字符串")
+    name = name.strip()
+    if not NAME_RE.match(name) or name in (".", "..") or ".." in name:
+        raise ValueError("非法项目名: 只允许字母/数字开头, 仅含字母数字 . _ - , 长度 1-64")
+    return name
+
+
+def format_size(size):
+    for unit in ["B", "KB", "MB", "GB"]:
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def get_dir_stats(path):
+    """统计文件数/大小, 跳过 .git/node_modules 等重目录, 超 20000 个文件后只计大小近似值."""
+    total_size = 0
+    file_count = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        for f in files:
+            if f == ".agy-mgr.json":
+                continue
+            fp = os.path.join(root, f)
+            if os.path.islink(fp):
+                continue
+            try:
+                total_size += os.path.getsize(fp)
+            except OSError:
+                continue
+            file_count += 1
+            if file_count >= 20000:
+                return file_count, format_size(total_size) + "+"
+    return file_count, format_size(total_size)
+
+
+def _which_or_raise(cmd):
+    if not shutil.which(cmd):
+        raise RuntimeError(f"缺少依赖: {cmd} 未安装, 请先安装后再试")
+    return cmd
+
+
+def get_tmux_sessions():
+    sessions = []
+    if not shutil.which("tmux"):
+        return sessions
+    try:
+        out = subprocess.check_output(
+            ["tmux", "list-sessions", "-F", "#{session_name}|#{session_created}"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+        )
+    except Exception:
+        return sessions
+    for line in out.strip().splitlines():
+        if "|" not in line:
+            continue
+        name, created_ts = line.split("|", 1)
+        if not name.startswith("agy-"):
+            continue
+        try:
+            proj = name[4:]
+            validate_name(proj)
+            created_str = datetime.fromtimestamp(int(created_ts)).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            continue
+        sessions.append({"session": name, "project": proj, "created": created_str})
+    return sessions
+
+
+def list_projects():
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    running_projects = {s["project"] for s in get_tmux_sessions()}
+    items = []
+    for name in sorted(os.listdir(PROJECTS_DIR)):
+        if name.startswith("."):
+            continue
+        try:
+            validate_name(name)
+        except ValueError:
+            continue
+        full = os.path.join(PROJECTS_DIR, name)
+        if not os.path.isdir(full) or os.path.islink(full):
+            continue
+        files, size = get_dir_stats(full)
+        mtime = datetime.fromtimestamp(os.path.getmtime(full)).strftime("%Y-%m-%d %H:%M")
+        items.append({"name": name, "files": files, "size": size, "mtime": mtime,
+                      "running": name in running_projects})
+    return items
+
+
+# ---- ttyd: 每个项目一个端口、一个进程, 互不干扰 ----
+_ttyd_lock = threading.Lock()
+_ttyd_by_project = {}  # project -> {"port": int, "proc": Popen}
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _stop_ttyd(project):
+    with _ttyd_lock:
+        entry = _ttyd_by_project.pop(project, None)
+    if entry and entry["proc"].poll() is None:
+        entry["proc"].terminate()
+        try:
+            entry["proc"].wait(timeout=3)
+        except Exception:
+            entry["proc"].kill()
+
+
+def stop_all_ttyd():
+    for project in list(_ttyd_by_project):
+        _stop_ttyd(project)
+
+
+def ensure_tmux_and_ttyd(project_name):
+    """拉起 tmux 会话 + 该项目专属 ttyd, 返回 ttyd 地址. 全程 argv 调用, 不走 shell."""
+    project_name = validate_name(project_name)
+    _which_or_raise("tmux")
+    _which_or_raise("ttyd")
+    _which_or_raise("proot-distro")
+    session = f"agy-{project_name}"
+    check = subprocess.run(["tmux", "has-session", "-t", session],
+                           stderr=subprocess.DEVNULL)
+    if check.returncode != 0:
+        # 内层 bash -c 的参数用 shlex.quote 包裹, 即使校验被绕过也不会注入
+        import shlex
+        q = shlex.quote(project_name)
+        inner = (
+            'export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:$PATH"; '
+            f"mkdir -p ~/projects/{q} && cd ~/projects/{q} && exec agy"
+        )
+        subprocess.run(
+            ["tmux", "new-session", "-d", "-s", session,
+             "proot-distro", "login", "ubuntu", "--", "bash", "-c", inner],
+            check=True, timeout=15,
+        )
+        time.sleep(0.4)
+
+    with _ttyd_lock:
+        entry = _ttyd_by_project.get(project_name)
+        if entry and entry["proc"].poll() is None:
+            return f"http://127.0.0.1:{entry['port']}"
+        port = _free_port()
+        proc = subprocess.Popen(
+            ["ttyd", "-W", "-i", "127.0.0.1", "-p", str(port),
+             "tmux", "attach-session", "-t", session],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _ttyd_by_project[project_name] = {"port": port, "proc": proc}
+    time.sleep(0.3)
+    if proc.poll() is not None:
+        with _ttyd_lock:
+            _ttyd_by_project.pop(project_name, None)
+        raise RuntimeError("ttyd 启动失败, 请检查 ttyd / tmux 是否正常")
+    return f"http://127.0.0.1:{port}"
+
+
+def extract_session_meta(filepath):
+    """只读前 64KB, .jsonl 逐行解析消息, .json 只取 title/id/前 4 条消息. 不直接吐原始文件."""
+    title, preview, resume_id = "", "", os.path.splitext(os.path.basename(filepath))[0]
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(65536)
+        if filepath.endswith(".jsonl"):
+            lines = []
+            for line in head.splitlines()[:4]:
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(m, dict):
+                    content = str(m.get("content") or m.get("text") or "")[:140]
+                    if content:
+                        lines.append(f"[{m.get('role', 'msg')}]: {content}")
+            preview = "\n".join(lines)
+        elif filepath.endswith(".json"):
+            data = json.loads(head)
+            if isinstance(data, dict):
+                title = str(data.get("title") or data.get("name") or "")[:60]
+                resume_id = str(data.get("id") or data.get("sessionId") or resume_id)
+                msgs = data.get("messages") or data.get("history") or []
+                if isinstance(msgs, list):
+                    lines = []
+                    for m in msgs[:4]:
+                        if isinstance(m, dict):
+                            content = str(m.get("content") or m.get("text") or "")[:140]
+                            if content:
+                                lines.append(f"[{m.get('role', 'msg')}]: {content}")
+                    preview = "\n".join(lines)
+                    if not title and lines:
+                        title = lines[0][:36]
+    except Exception:
+        pass
+    return title, preview, resume_id
+
+
+def list_sessions():
+    history = []
+    seen = set()
+    scan_dirs = [d for d in SESSION_CANDIDATES if os.path.isdir(d)]
+    for base in (os.path.join(UBUNTU_ROOT, ".antigravity"),
+                 os.path.join(UBUNTU_ROOT, ".config/antigravity")):
+        if os.path.isdir(base):
+            scan_dirs.append(base)
+    for base_dir in scan_dirs:
+        for root, _, files in os.walk(base_dir):
+            for fname in files:
+                if not (fname.endswith(".json") or fname.endswith(".jsonl")):
+                    continue
+                if fname in ("config.json", "settings.json", "auth.json", "state.json",
+                             "creds.json", "credentials.json"):
+                    continue
+                full = os.path.join(root, fname)
+                if full in seen:
+                    continue
+                seen.add(full)
+                try:
+                    stat = os.stat(full)
+                except OSError:
+                    continue
+                title, preview, resume_id = extract_session_meta(full)
+                history.append({
+                    "id": resume_id, "name": fname, "title": title, "preview": preview,
+                    "rel_path": os.path.relpath(full, UBUNTU_ROOT),
+                    "size": format_size(stat.st_size),
+                    "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    "ts": stat.st_mtime,
+                })
+    history.sort(key=lambda x: x["ts"], reverse=True)
+    return {"tmux": get_tmux_sessions(), "history": history[:MAX_HISTORY_FILES]}
+
+
+def move_to_trash(name):
+    """删除 = 移入回收站, 返回回收站里的名字, 可恢复."""
+    name = validate_name(name)
+    src = os.path.join(PROJECTS_DIR, name)
+    if not os.path.isdir(src):
+        raise FileNotFoundError("项目不存在")
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest_name = f"{name}__{stamp}"
+    dest = os.path.join(TRASH_DIR, dest_name)
+    shutil.move(src, dest)
+    return dest_name
+
+
+def list_trash():
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    out = []
+    for name in sorted(os.listdir(TRASH_DIR), reverse=True):
+        full = os.path.join(TRASH_DIR, name)
+        if os.path.isdir(full):
+            out.append({"name": name,
+                        "mtime": datetime.fromtimestamp(os.path.getmtime(full)).strftime("%Y-%m-%d %H:%M")})
+    return out
+
+
+def restore_from_trash(trash_name):
+    if ".." in trash_name or "/" in trash_name or "\\" in trash_name:
+        raise ValueError("非法回收站名")
+    src = os.path.join(TRASH_DIR, trash_name)
+    if not os.path.isdir(src):
+        raise FileNotFoundError("回收站里没有这个项目")
+    base = trash_name.rsplit("__", 1)[0]
+    name = validate_name(base)
+    dest = os.path.join(PROJECTS_DIR, name)
+    if os.path.exists(dest):
+        raise FileExistsError(f"~/projects/{name} 已存在, 先改名或删除它再恢复")
+    shutil.move(src, dest)
+    return name
+
+
+def export_project(name):
+    name = validate_name(name)
+    src = os.path.join(PROJECTS_DIR, name)
+    if not os.path.isdir(src):
+        raise FileNotFoundError("项目不存在")
+    files, size_str = get_dir_stats(src)
+    # 粗略防超大导出: 实际打包时再按字节数卡
+    os.makedirs(SDCARD_DOWNLOAD, exist_ok=True)
+    out_zip = os.path.join(SDCARD_DOWNLOAD, f"{name}.zip")
+    total = 0
+    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, filenames in os.walk(src):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for file in filenames:
+                abs_path = os.path.join(root, file)
+                if os.path.islink(abs_path):
+                    continue
+                total += os.path.getsize(abs_path)
+                if total > MAX_EXPORT_BYTES:
+                    raise ValueError("项目超过 500MB, 拒绝打包导出")
+                rel_path = os.path.relpath(abs_path, src)
+                zf.write(abs_path, os.path.join(name, rel_path))
+    return out_zip
+
+
+# ---- v2: 预设、模型发现、流式运行 ----
+def _preset_path(name):
+    return os.path.join(PROJECTS_DIR, validate_name(name), ".agy-mgr.json")
+
+
+def load_preset(name):
+    try:
+        with open(_preset_path(name), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_preset(name, preset):
+    name = validate_name(name)
+    if not isinstance(preset, dict):
+        raise ValueError("预设必须是对象")
+    out = {"model": "", "effort": "", "mode": "", "agent": "",
+           "sandbox": True, "allow_edits": False, "timeout": RUN_TIMEOUT_DEFAULT,
+           "conversation_id": ""}
+    for k in ("model", "agent"):
+        v = str(preset.get(k) or "").strip()
+        if v and not MODEL_RE.match(v):
+            raise ValueError(f"非法 {k}: 长度 1-128, 不能含控制字符")
+        out[k] = v
+    if (preset.get("effort") or "") not in EFFORTS:
+        raise ValueError("非法 effort")
+    out["effort"] = preset.get("effort") or ""
+    if (preset.get("mode") or "") not in MODES:
+        raise ValueError("非法 mode")
+    out["mode"] = preset.get("mode") or ""
+    out["sandbox"] = bool(preset.get("sandbox", True))
+    out["allow_edits"] = bool(preset.get("allow_edits", False))
+    try:
+        out["timeout"] = max(30, min(RUN_TIMEOUT_MAX, int(preset.get("timeout") or RUN_TIMEOUT_DEFAULT)))
+    except Exception:
+        out["timeout"] = RUN_TIMEOUT_DEFAULT
+    conv = str(preset.get("conversation_id") or "").strip()
+    if conv and not MODEL_RE.match(conv):
+        raise ValueError("非法 conversation_id")
+    out["conversation_id"] = conv
+    os.makedirs(os.path.dirname(_preset_path(name)), exist_ok=True)
+    with open(_preset_path(name), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    return out
+
+
+def _agy_base_override():
+    cmd = os.environ.get("AGY_MGR_AGY_CMD", "").strip()
+    return shlex.split(cmd) if cmd else None
+
+
+def _popen_agy(agy_argv, project=None):
+    """启动 agy, 返回 Popen. 提示等参数走 argv, stdin 一律 DEVNULL (agy -p 不读 stdin)."""
+    override = _agy_base_override()
+    if override:
+        argv = override + list(agy_argv)
+        cwd = os.path.join(PROJECTS_DIR, project) if project else None
+        return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+    if shutil.which("proot-distro"):
+        if project:
+            inner = f"cd ~/projects/{shlex.quote(project)} && exec agy \"$@\""
+            argv = ["proot-distro", "login", "ubuntu", "--", "bash", "-c", inner, "agy-run"] + list(agy_argv)
+        else:
+            argv = ["proot-distro", "login", "ubuntu", "--", "agy"] + list(agy_argv)
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+    argv = ["agy"] + list(agy_argv)
+    cwd = os.path.join(PROJECTS_DIR, project) if project else None
+    return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+
+
+_models_cache = {"at": 0, "models": [], "error": ""}
+
+
+def discover_models():
+    """跑 `agy models` 拿模型列表, 1 小时缓存. 失败不抛错, 由 UI  fallback 到手动填."""
+    if time.time() - _models_cache["at"] < 3600 and _models_cache["models"]:
+        return _models_cache["models"], ""
+    try:
+        proc = _popen_agy(["models"])
+        out, _err = proc.communicate(timeout=20)
+        text = ANSI_RE.sub("", out.decode("utf-8", errors="ignore"))
+        models = []
+        try:
+            data = json.loads(text)
+            items = data if isinstance(data, list) else data.get("models", []) if isinstance(data, dict) else []
+            for it in items:
+                mid = it.get("id") or it.get("model") or it if isinstance(it, dict) else it
+                if isinstance(mid, str) and mid.strip():
+                    models.append({"id": mid.strip(), "label": str(it.get("name") or mid).strip() if isinstance(it, dict) else mid.strip()})
+        except Exception:
+            for line in text.splitlines():
+                line = line.strip(" \t-|")
+                if not line or line.lower().startswith(("model", "available", "---")):
+                    continue
+                tok = line.split()[0].strip(",")
+                if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$", tok) and tok not in [m["id"] for m in models]:
+                    models.append({"id": tok, "label": line[:80]})
+        models = models[:200]
+        if not models:
+            raise RuntimeError("agy models 未返回可用模型 (可能未登录, 或该版本无此命令)")
+        _models_cache.update({"at": time.time(), "models": models, "error": ""})
+        return models, ""
+    except Exception as e:
+        _models_cache["error"] = str(e)
+        return [], str(e)
+
+
+class RunJob:
+    def __init__(self, project, prompt, preset):
+        self.id = uuid.uuid4().hex[:12]
+        self.project = project
+        self.prompt = prompt
+        self.preset = preset
+        self.status = "running"
+        self.started = time.time()
+        self.ended = None
+        self.proc = None
+        self.events = queue.Queue(maxsize=2000)
+        self._out = []
+        self._out_len = 0
+        self.dropped = 0
+        self.lines = 0
+        self.conversation_id = preset.get("conversation_id") or ""
+        self.usage = {}
+        self.error = ""
+        self._delta_chars = 0
+        self._lock = threading.Lock()
+
+    def _emit(self, kind, **kw):
+        try:
+            self.events.put_nowait({"type": kind, **kw})
+        except queue.Full:
+            try:
+                self.events.get_nowait()
+                self.events.put_nowait({"type": kind, **kw})
+            except Exception:
+                pass
+
+    def append_text(self, text):
+        if not text:
+            return
+        self._emit("text", text=text)
+        with self._lock:
+            self.lines += text.count("\n")
+            if self._out_len + len(text) <= MAX_RUN_OUTPUT:
+                self._out.append(text)
+                self._out_len += len(text)
+            else:
+                room = MAX_RUN_OUTPUT - self._out_len
+                if room > 0:
+                    self._out.append(text[:room])
+                    self._out_len += room
+                self.dropped += len(text) - max(room, 0)
+
+    def text(self):
+        with self._lock:
+            return "".join(self._out)
+
+    def finish(self, status, error=""):
+        self.status = status
+        self.error = error
+        self.ended = time.time()
+        self._emit("done", status=status, error=error,
+                   conversation_id=self.conversation_id, usage=self.usage,
+                   dropped=self.dropped)
+
+
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+def _iter_lines(stream):
+    """按行读 stdout, 单行超 64KB 时截断该行余下部分, 防止一行撑爆内存."""
+    while True:
+        chunk = stream.readline(65536)
+        if not chunk:
+            break
+        if len(chunk) >= 65536 and not chunk.endswith(b"\n"):
+            yield chunk
+            while True:
+                rest = stream.readline(65536)
+                if not rest or rest.endswith(b"\n"):
+                    break
+            continue
+        yield chunk
+
+
+def _run_job_thread(job):
+    preset = job.preset
+    argv = ["-p", job.prompt, "--output-format", "stream-json"]
+    if preset.get("model"):
+        argv += ["--model", preset["model"]]
+    if preset.get("effort"):
+        argv += ["--effort", preset["effort"]]
+    if preset.get("mode"):
+        argv += ["--mode", preset["mode"]]
+    if preset.get("agent"):
+        argv += ["--agent", preset["agent"]]
+    if preset.get("sandbox", True):
+        argv += ["--sandbox"]
+    if preset.get("allow_edits"):
+        argv += ["--dangerously-skip-permissions"]
+    if job.conversation_id:
+        argv += ["--conversation", job.conversation_id]
+    argv += ["--print-timeout", f"{preset.get('timeout', RUN_TIMEOUT_DEFAULT)}s"]
+    timeout = preset.get("timeout", RUN_TIMEOUT_DEFAULT)
+    try:
+        job.proc = _popen_agy(argv, project=job.project)
+    except Exception as e:
+        job.finish("error", f"启动 agy 失败: {e}")
+        return
+
+    def drain_stderr():
+        try:
+            data = job.proc.stderr.read(32768) or b""
+            if data:
+                job._emit("log", text=ANSI_RE.sub("", data.decode("utf-8", errors="ignore"))[-4000:])
+        except Exception:
+            pass
+
+    threading.Thread(target=drain_stderr, daemon=True).start()
+    stream_json_ok = False
+    try:
+        for raw in _iter_lines(job.proc.stdout):
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    raise ValueError("not obj")
+                stream_json_ok = True
+                ev = obj.get("event") or obj.get("type") or ""
+                if ev == "result" or "result" in obj:
+                    res = obj.get("result") or obj
+                    if isinstance(res, dict):
+                        if res.get("conversation_id"):
+                            job.conversation_id = str(res["conversation_id"])
+                        if res.get("usage"):
+                            job.usage = res["usage"]
+                        if job._delta_chars == 0 and res.get("response"):
+                            job.append_text(str(res["response"]))
+                        if res.get("error"):
+                            job.error = str(res["error"])
+                elif ev == "step_update" or "step_update" in obj:
+                    su = obj.get("step_update") or obj
+                    if isinstance(su, dict):
+                        if su.get("text_delta"):
+                            job._delta_chars += len(str(su["text_delta"]))
+                            job.append_text(str(su["text_delta"]))
+                        if su.get("tool_info"):
+                            ti = su["tool_info"]
+                            job._emit("tool", text=str(ti.get("name") or ti)[:200])
+                        if su.get("usage"):
+                            job.usage = su["usage"]
+                elif ev == "init":
+                    init = obj.get("init") or {}
+                    if isinstance(init, dict) and init.get("model"):
+                        job._emit("log", text=f"模型: {init['model']}")
+                else:
+                    if obj.get("text"):
+                        job.append_text(str(obj["text"]))
+            except Exception:
+                job.append_text(line + "\n")
+        try:
+            rc = job.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_job_proc(job)
+            job.finish("timeout", f"超过 {timeout} 秒外部超时, 已杀掉进程")
+            return
+        if rc != 0 and not job.text().strip() and not stream_json_ok:
+            err = (job.error or "").strip()
+            job.finish("error", f"agy 退出码 {rc}" + (f": {err}" if err else " (可能是不支持 --output-format 的旧版本, 试试在终端里跑 agy --version)"))
+            return
+        job.finish("done" if rc == 0 else "error", "" if rc == 0 else f"agy 退出码 {rc}")
+    except Exception as e:
+        _kill_job_proc(job)
+        job.finish("error", str(e))
+    finally:
+        if job.conversation_id:
+            try:
+                p = load_preset(job.project)
+                p["conversation_id"] = job.conversation_id
+                save_preset(job.project, p)
+            except Exception:
+                pass
+
+
+def _kill_job_proc(job):
+    proc = job.proc
+    if not proc:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def start_run(project, prompt, preset_in, continue_last=False):
+    project = validate_name(project)
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise ValueError("提示不能为空")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError(f"提示超长, 上限 {MAX_PROMPT_CHARS} 字符 (单个 argv 参数约 128KB)")
+    with _jobs_lock:
+        running = sum(1 for j in _jobs.values() if j.status == "running")
+        if running >= MAX_RUNS:
+            raise ValueError(f"同时运行的作业已满 ({MAX_RUNS} 个), 等一个跑完再试")
+    preset = save_preset(project, preset_in or {})
+    if not continue_last:
+        preset["conversation_id"] = ""
+    else:
+        preset["conversation_id"] = load_preset(project).get("conversation_id") or preset.get("conversation_id") or ""
+    job = RunJob(project, prompt, preset)
+    with _jobs_lock:
+        _jobs[job.id] = job
+    threading.Thread(target=_run_job_thread, args=(job,), daemon=True).start()
+    return job
+
+
+def cancel_run(job_id):
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if not job:
+        raise FileNotFoundError("作业不存在")
+    if job.status == "running":
+        _kill_job_proc(job)
+        job.finish("cancelled", "已取消")
+    return job
+
+
+# ---- UI: 单强调色、列表行、去渐变/毛玻璃 ----
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AGY-MGR</title>
+<style>
+  :root{--bg:#0a0b0d;--panel:#111318;--panel2:#0d0f12;--line:#22262d;--line2:#2e333b;
+    --text:#f2f3f5;--dim:#9aa0a8;--dim2:#6b7178;--accent:#f2f3f5;--accent-ink:#0a0b0d;
+    --ok:#34c77b;--danger:#f2555a;--warn:#e8a13a;--radius:12px;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);
+    font:14px/1.6 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:820px;margin:0 auto;padding:0 20px}
+  /* header */
+  header{border-bottom:1px solid var(--line);background:var(--panel2);position:sticky;top:0;z-index:40}
+  header::before{content:"";display:block;height:1px;background:var(--line2)}
+  .top-inner{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0 12px}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .logo{width:38px;height:38px;flex:none;background:transparent;display:flex;align-items:center;justify-content:center;}
+    display:flex;align-items:center;justify-content:center;font:800 19px/1 var(--mono);letter-spacing:-.05em}
+  .brand h1{font-size:17px;font-weight:800;letter-spacing:.04em;line-height:1.2}
+  .brand h1 span{color:var(--accent)}
+  .brand p{color:var(--dim2);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase}
+  .head-right{display:flex;align-items:center;gap:8px;flex:none}
+  .status{font:12px/1 var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:7px 10px;background:var(--panel)}
+  .ver{font:700 11px/1 var(--mono);color:var(--accent);border:1px solid rgba(255,255,255,.30);border-radius:6px;padding:6px 7px}
+  .tabs{display:flex;gap:4px;padding:0 0 0}
+  .tabs button{background:none;border:none;border-bottom:2px solid transparent;color:var(--dim);
+    padding:10px 12px 11px;font-size:13.5px;font-weight:650;cursor:pointer;letter-spacing:.01em}
+  .tabs button:hover{color:var(--text)}
+  .tabs button.on{color:var(--text);border-bottom-color:var(--accent)}
+  main{padding:22px 0 56px}
+  /* controls */
+  .row-bar{display:flex;gap:8px;margin-bottom:12px}
+  input,select,textarea{width:100%;background:var(--panel);border:1px solid var(--line);color:var(--text);
+    padding:10px 12px;border-radius:9px;font-size:14px;outline:none}
+  input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(255,255,255,.10)}
+  input::placeholder,textarea::placeholder{color:var(--dim2)}
+  select{appearance:none}
+  .btn{border:1px solid var(--line2);background:var(--panel);color:var(--text);border-radius:9px;
+    padding:9px 14px;font-size:13px;font-weight:650;cursor:pointer;white-space:nowrap}
+  .btn:hover{border-color:var(--dim);background:#171a1f}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+  .btn.primary:hover{background:#dcdce0;border-color:#dcdce0;color:var(--accent-ink)}
+  .btn.danger{color:var(--danger)}
+  .btn.danger:hover{border-color:var(--danger);background:rgba(242,85,90,.08)}
+  .btn:disabled{opacity:.45;cursor:default}
+  /* list */
+  .list{border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:var(--panel)}
+  .item{display:grid;grid-template-columns:38px minmax(0,1fr) auto;gap:12px;align-items:center;
+    padding:14px 16px;border-bottom:1px solid var(--line)}
+  .item:last-child{border-bottom:none}
+  .item:hover{background:#14171b}
+  .avatar{width:38px;height:38px;border-radius:9px;background:#1a1e24;border:1px solid var(--line);
+    display:flex;align-items:center;justify-content:center;font:700 16px/1 var(--mono);color:var(--text);text-transform:uppercase}
+  .item.is-running .avatar{border-color:rgba(52,199,123,.45);color:var(--ok)}
+  .meta{min-width:0}
+  .name{font-weight:700;font-size:14.5px;display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .badge{flex:none;font:700 10.5px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;
+    color:var(--ok);border:1px solid rgba(52,199,123,.35);background:rgba(52,199,123,.08);
+    border-radius:999px;padding:4px 7px}
+  .sub{color:var(--dim);font:12px/1.5 var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .acts{display:flex;gap:6px;flex:none}
+  .acts .btn{padding:7px 11px;font-size:12.5px}
+  .sec{color:var(--dim);font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;margin:24px 0 8px}
+  .empty{padding:32px 16px;text-align:center;color:var(--dim);font-size:13px}
+  /* run panel */
+  .panel{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);padding:18px}
+  .panel + .panel{margin-top:14px}
+  .panel h2{font-size:13px;font-weight:750;letter-spacing:.02em;margin-bottom:14px;display:flex;justify-content:space-between;align-items:baseline}
+  .panel h2 span{color:var(--dim2);font:11px var(--mono);font-weight:500}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .field label{display:block;color:var(--dim);font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;margin:0 0 6px}
+  .field{margin-bottom:0}
+  .field.full{grid-column:1/-1}
+  .check{display:flex;gap:9px;align-items:flex-start;color:var(--dim);font-size:13px;line-height:1.5;padding:7px 0}
+  .check input{width:auto;flex:none;margin-top:3px;accent-color:var(--accent)}
+  .warn{color:var(--warn)}
+  textarea{min-height:120px;resize:vertical;line-height:1.6}
+  .console{border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:#08090b}
+  .console-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  .console-bar i{width:10px;height:10px;border-radius:50%;background:#2a2e35;flex:none}
+  .console-bar i:first-child{background:#f2f3f5}
+  .console-bar b{font:700 11px/1 var(--mono);letter-spacing:.1em;color:var(--dim)}
+  .console-bar span{margin-left:auto;font:11px var(--mono);color:var(--dim2)}
+  #runOut{border:none;border-radius:0;background:transparent;padding:14px 16px;
+    font:12.5px/1.7 var(--mono);color:#d6dae0;white-space:pre-wrap;word-break:break-word;
+    height:52vh;min-height:280px;overflow:auto}
+  #runMeta{color:var(--dim);font:12px var(--mono);margin:10px 2px 0}
+  #runTools{font-size:12.5px;color:var(--dim)}
+  #runTools div{padding:7px 2px;border-bottom:1px solid var(--line)}
+  #runTools div:last-child{border-bottom:none}
+  pre{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:10px 12px;
+    font:12px/1.6 var(--mono);color:#c9cdd3;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;margin:10px 0}
+  .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#1c1f24;
+    border:1px solid var(--line2);color:#fff;padding:10px 18px;border-radius:999px;font-size:13px;
+    display:none;max-width:92vw;box-shadow:0 12px 32px rgba(0,0,0,.5)}
+  .toast.show{display:block}
+  @media (max-width:620px){
+    .wrap{padding:0 14px}
+    .grid{grid-template-columns:1fr}
+    .item{grid-template-columns:34px minmax(0,1fr);grid-template-rows:auto auto}
+    .avatar{width:34px;height:34px}
+    .acts{grid-column:1/-1}
+    .brand p{display:none}
+    .status{display:none}
+  }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="top-inner">
+    <div class="brand"><div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 113" width="38" height="38" role="img" aria-label="Google Antigravity"><g clip-path="url(#clip0_6001_463)"><path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="#3186FF"></path><mask id="mask0_6001_463" maskUnits="userSpaceOnUse" x="13" y="18" width="85" height="78" style="mask-type: alpha;"><path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="black"></path></mask><g mask="url(#mask0_6001_463)"><g filter="url(#filter0_f_6001_463)"><ellipse cx="22.7873" cy="26.8098" rx="22.7873" ry="26.8098" transform="matrix(-0.112784 0.99362 -0.99362 -0.112781 66.2473 -15.5344)" fill="#FFE432"></ellipse></g><g filter="url(#filter1_f_6001_463)"><ellipse cx="96.491" cy="35.1231" rx="29.5007" ry="30.1492" transform="rotate(76.9243 96.491 35.1231)" fill="#FC413D"></ellipse></g><g filter="url(#filter2_f_6001_463)"><ellipse cx="9.02988" cy="41.6647" rx="30.832" ry="39.9417" transform="rotate(74.1257 9.02988 41.6647)" fill="#00B95C"></ellipse></g><g filter="url(#filter3_f_6001_463)"><ellipse cx="9.02988" cy="41.6647" rx="30.832" ry="39.9417" transform="rotate(74.1257 9.02988 41.6647)" fill="#00B95C"></ellipse></g><g filter="url(#filter4_f_6001_463)"><ellipse cx="11.2212" cy="42.8915" rx="30.22" ry="33.2695" transform="rotate(45.6065 11.2212 42.8915)" fill="#00B95C"></ellipse></g><g filter="url(#filter5_f_6001_463)"><ellipse cx="75.7546" cy="104.822" rx="29.0177" ry="27.943" transform="rotate(76.9243 75.7546 104.822)" fill="#3186FF"></ellipse></g><g filter="url(#filter6_f_6001_463)"><ellipse cx="33.5661" cy="35.4043" rx="33.5661" ry="35.4043" transform="matrix(-0.409539 0.912293 -0.912294 -0.409537 101.25 -15.1674)" fill="#FBBC04"></ellipse></g><g filter="url(#filter7_f_6001_463)"><path d="M2.56802 149.695C-15.8116 142.48 15.5987 83.1163 23.4093 63.2203C31.22 43.3244 52.4514 33.0447 70.831 40.26C89.2107 47.4753 110.996 87.2162 103.185 107.112C95.3742 127.008 20.9477 156.91 2.56802 149.695Z" fill="#3186FF"></path></g><g filter="url(#filter8_f_6001_463)"><path d="M113.934 75.8079C109.013 81.5509 96.1724 78.6224 85.253 69.2667C74.3335 59.911 69.4704 47.6711 74.391 41.928C79.3116 36.185 92.1525 39.1136 103.072 48.4692C113.991 57.8249 118.855 70.0648 113.934 75.8079Z" fill="#749BFF"></path></g><g filter="url(#filter9_f_6001_463)"><ellipse cx="92.611" cy="23.7962" rx="44.2411" ry="27.5016" transform="rotate(34.0763 92.611 23.7962)" fill="#FC413D"></ellipse></g><g filter="url(#filter10_f_6001_463)"><ellipse cx="23.4949" cy="29.5887" rx="23.7071" ry="13.7869" transform="rotate(112.516 23.4949 29.5887)" fill="#FFEE48"></ellipse></g></g></g><defs><filter id="filter0_f_6001_463" x="2.49348" y="-26.5423" width="69.0899" height="61.2525" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="3.89034" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter1_f_6001_463" x="28.7524" y="-32.0333" width="135.477" height="134.313" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="18.8078" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter2_f_6001_463" x="-62.2884" y="-21.9253" width="142.637" height="127.18" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter3_f_6001_463" x="-62.2884" y="-21.9253" width="142.637" height="127.18" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter4_f_6001_463" x="-52.5697" y="-20.8346" width="127.582" height="127.452" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter5_f_6001_463" x="17.3619" y="45.4646" width="116.786" height="118.715" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.1937" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter6_f_6001_463" x="-7.44765" y="-60.4737" width="125.303" height="122.858" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="13.7698" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter7_f_6001_463" x="-27.7086" y="13.3597" width="157.119" height="162.029" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="12.297" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter8_f_6001_463" x="50.4638" y="16.981" width="87.3973" height="83.7738" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="11.0036" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter9_f_6001_463" x="34.2604" y="-28.457" width="116.701" height="104.506" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="9.29385" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter10_f_6001_463" x="-15.1522" y="-15.9493" width="77.2941" height="91.076" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="11.5027" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><clipPath id="clip0_6001_463"><rect width="869" height="113" fill="white"></rect></clipPath></defs></svg></div><div><h1>AGY<span>-MGR</span></h1><p>Antigravity &middot; Termux</p></div></div>
+    <div class="head-right"><span class="status" id="status">加载中…</span><span class="ver">v2</span></div>
+  </div>
+  <nav class="tabs">
+    <button id="tab-proj" class="on" data-tab="proj">项目</button>
+    <button id="tab-run" data-tab="run">运行</button>
+    <button id="tab-sess" data-tab="sess">会话与进程</button>
+    <button id="tab-trash" data-tab="trash">回收站</button>
+  </nav>
+</div></header>
+<main class="wrap">
+  <section id="view-proj">
+    <div class="row-bar">
+      <input id="newName" placeholder="新建项目名：字母数字开头，仅含字母数字 . _ -" maxlength="64">
+      <button class="btn primary" id="createBtn">新建</button>
+    </div>
+    <div class="row-bar"><input id="searchInput" placeholder="搜索项目…"></div>
+    <div class="list" id="projList"></div>
+  </section>
+  <section id="view-run" hidden>
+    <div class="panel">
+      <h2>运行设置 <span>agy -p · stream-json</span></h2>
+      <div class="grid">
+        <div class="field"><label>项目</label><select id="runProject"></select></div>
+        <div class="field"><label>模型</label>
+          <input id="runModel" list="modelList" placeholder="留空用默认，或填模型 slug">
+          <datalist id="modelList"></datalist></div>
+        <div class="field"><label>思考档位 · effort</label>
+          <select id="runEffort"><option value="">默认</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></div>
+        <div class="field"><label>执行模式 · mode</label>
+          <select id="runMode"><option value="">默认</option><option>default</option><option>plan</option><option>accept-edits</option><option>auto</option></select></div>
+        <div class="field"><label>超时</label>
+          <select id="runTimeout"><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="900">15 分钟</option></select></div>
+        <div class="field"><label>&nbsp;</label>
+          <div style="display:flex;gap:8px"><button class="btn primary" id="runBtn" style="flex:1">运行</button>
+          <button class="btn danger" id="runCancelBtn" disabled>取消</button></div></div>
+      </div>
+      <label class="check"><input type="checkbox" id="runSandbox" checked> <span>沙箱 <code>--sandbox</code>（默认开）</span></label>
+      <label class="check"><input type="checkbox" id="runAllowEdits"> <span>允许改动 <code>--dangerously-skip-permissions</code> —— 自动放行工具权限，<span class="warn">只有明确要改文件 / 跑命令时才勾</span></span></label>
+      <label class="check"><input type="checkbox" id="runContinue"> <span>继续上次会话（用上次跑完的 conversation_id，不勾就是新会话）</span></label>
+    </div>
+    <div class="panel">
+      <h2>提示 <span>上限 100000 字符</span></h2>
+      <textarea id="runPrompt" maxlength="100000" placeholder="例如：帮我把这个项目里的 TODO 列出来，不要改文件"></textarea>
+      <div class="row-bar" style="margin:12px 0 0"><button class="btn" id="runClearBtn">清空输出</button></div>
+    </div>
+    <div class="panel" style="padding:0;overflow:hidden">
+      <div class="console">
+        <div class="console-bar"><i></i><i></i><i></i><b>OUTPUT</b><span id="runMetaTop">未运行</span></div>
+        <pre id="runOut">输出会流式显示在这里。防卡死：服务端每作业最多存 512KB，浏览器只显示最近 200KB、每 200ms 批量刷一次，不做 Markdown / 高亮渲染。</pre>
+      </div>
+      <div id="runMeta">未运行</div>
+    </div>
+    <div class="sec">工具调用</div><div id="runTools"></div>
+  </section>
+  <section id="view-sess" hidden>
+    <div class="sec">运行中的 TMUX</div><div class="list" id="tmuxList"></div>
+    <div class="sec">历史会话</div><div class="list" id="sessList"></div>
+  </section>
+  <section id="view-trash" hidden>
+    <div class="sec">删除的项目会先到这里，可恢复</div><div class="list" id="trashList"></div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+let allProjects = [];
+let toastTimer = null;
+function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('show'),2600); }
+function el(tag, cls, text){ const n=document.createElement(tag); if(cls) n.className=cls;
+  if(text!==undefined) n.textContent=text; return n; }
+function btn(label, cls, fn){ const b=el('button','btn '+(cls||''),label); b.addEventListener('click',fn); return b; }
+async function api(path, body){
+  const r = await fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+  const d = await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(!r.ok && d.error===undefined) d.error='请求失败 '+r.status;
+  return d;
+}
+function switchTab(tab){
+  for(const t of ['proj','run','sess','trash']){
+    document.getElementById('tab-'+t).classList.toggle('on', t===tab);
+    document.getElementById('view-'+t).hidden = t!==tab;
+  }
+  if(tab==='proj') loadProjects(); else if(tab==='run') loadRunTab();
+  else if(tab==='sess') loadSessions(); else loadTrash();
+}
+// ---- 运行页：流式输出 + 防卡死渲染 ----
+let runES=null, runBuf='', runShown=0, runDroppedNote=false, runTimer=null, runJobId=null, runToolCount=0;
+async function loadRunTab(){
+  if(!allProjects.length) await loadProjects();
+  const sel=document.getElementById('runProject'); const cur=sel.value;
+  sel.textContent='';
+  for(const p of allProjects){ const o=document.createElement('option'); o.value=p.name; o.textContent=p.name; sel.append(o); }
+  if(cur) sel.value=cur;
+  if(sel.value) loadPreset(sel.value);
+  loadModels();
+}
+document.getElementById('runProject').addEventListener('change',e=>loadPreset(e.target.value));
+async function loadModels(){
+  const d=await api('/api/models');
+  const dl=document.getElementById('modelList'); dl.textContent='';
+  if(d.ok){ for(const m of d.models){ const o=document.createElement('option'); o.value=m.id; o.textContent=m.label||m.id; dl.append(o); } }
+  else { const o=document.createElement('option'); o.value=''; o.textContent='模型列表拉取失败，可手动填 slug'; dl.append(o); }
+}
+async function loadPreset(name){
+  const d=await api('/api/preset?name='+encodeURIComponent(name));
+  if(!d.ok) return;
+  document.getElementById('runModel').value=d.model||'';
+  document.getElementById('runEffort').value=d.effort||'';
+  document.getElementById('runMode').value=d.mode||'';
+  document.getElementById('runSandbox').checked=d.sandbox!==false;
+  document.getElementById('runAllowEdits').checked=!!d.allow_edits;
+  document.getElementById('runTimeout').value=String(d.timeout||300);
+}
+function runFlush(){
+  const pre=document.getElementById('runOut');
+  const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 120;
+  let shown=runBuf;
+  if(shown.length>200000){ shown='[已截断，只显示最近 200KB]\\n'+shown.slice(-200000); }
+  pre.textContent=shown;
+  if(nearBottom) pre.scrollTop=pre.scrollHeight;
+  const meta=(runJobId?('作业 '+runJobId+' · '):'') + runBuf.length+' 字符 · '+(runBuf.split('\\n').length-1)+' 行';
+  document.getElementById('runMeta').textContent=meta;
+  const top=document.getElementById('runMetaTop'); if(top) top.textContent=meta;
+}
+async function startRun(){
+  const project=document.getElementById('runProject').value;
+  const prompt=document.getElementById('runPrompt').value.trim();
+  if(!project) return toast('先选一个项目');
+  if(!prompt) return toast('先输入提示');
+  if(document.getElementById('runAllowEdits').checked && !confirm('“允许改动”会让 agy 自动放行所有工具权限（改文件、跑命令都不再问你），并已开沙箱。确定吗？')) return;
+  const body={project, prompt,
+    preset:{model:document.getElementById('runModel').value.trim(),
+      effort:document.getElementById('runEffort').value,
+      mode:document.getElementById('runMode').value,
+      sandbox:document.getElementById('runSandbox').checked,
+      allow_edits:document.getElementById('runAllowEdits').checked,
+      timeout:parseInt(document.getElementById('runTimeout').value,10)},
+    continue_last:document.getElementById('runContinue').checked};
+  const d=await api('/api/run/start', body);
+  if(!d.ok) return toast('启动失败: '+(d.error||''));
+  runJobId=d.job_id; runBuf=''; runToolCount=0;
+  document.getElementById('runTools').textContent='';
+  document.getElementById('runBtn').disabled=true;
+  document.getElementById('runCancelBtn').disabled=false;
+  document.getElementById('runMeta').textContent='运行中…';
+  if(runES) runES.close();
+  runES=new EventSource('/api/run/'+encodeURIComponent(runJobId)+'/stream');
+  runTimer=setInterval(runFlush,200);
+  runES.onmessage=e=>{
+    let m; try{ m=JSON.parse(e.data); }catch{ return; }
+    if(m.type==='text'){ runBuf+=m.text; if(runBuf.length>600000) runBuf=runBuf.slice(-600000); }
+    else if(m.type==='tool'){ runToolCount++;
+      if(runToolCount<=50){ const div=el('div'); div.textContent='工具: '+m.text; document.getElementById('runTools').append(div); } }
+    else if(m.type==='log'){ const div=el('div'); div.textContent=m.text; document.getElementById('runTools').append(div); }
+    else if(m.type==='done'){ runFlush(); clearInterval(runTimer);
+      let meta='已结束: '+m.status;
+      if(m.error) meta+=' · '+m.error;
+      if(m.conversation_id) meta+=' · 会话 '+m.conversation_id;
+      if(m.dropped) meta+=' · 服务端丢弃 '+m.dropped+' 字符';
+      if(m.usage&&m.usage.total_tokens) meta+=' · '+m.usage.total_tokens+' tokens';
+      document.getElementById('runMeta').textContent=meta;
+      document.getElementById('runBtn').disabled=false;
+      document.getElementById('runCancelBtn').disabled=true; runES.close(); }
+  };
+  runES.onerror=()=>{ /* EventSource 会自动重连；作业结束时服务端会关流 */ };
+}
+document.getElementById('runBtn').addEventListener('click',startRun);
+document.getElementById('runCancelBtn').addEventListener('click',async()=>{
+  if(!runJobId) return; await api('/api/run/cancel',{job_id:runJobId});
+  document.getElementById('runCancelBtn').disabled=true; });
+document.getElementById('runClearBtn').addEventListener('click',()=>{
+  runBuf=''; document.getElementById('runOut').textContent=''; document.getElementById('runTools').textContent='';
+  document.getElementById('runMeta').textContent='已清空（只清显示，不影响正在跑的作业）'; });
+document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
+async function loadProjects(){
+  allProjects = await api('/api/projects');
+  document.getElementById('status').textContent = allProjects.length+' 个项目';
+  renderProjects();
+}
+function renderProjects(){
+  const kw=(document.getElementById('searchInput').value||'').toLowerCase();
+  const list=document.getElementById('projList'); list.textContent='';
+  const rows=allProjects.filter(p=>p.name.toLowerCase().includes(kw));
+  if(!rows.length){ list.append(el('div','empty', kw?'未找到匹配的项目':'暂无项目，在上方输入名称新建')); return; }
+  for(const p of rows){
+    const item=el('div','item'+(p.running?' is-running':''));
+    item.append(el('div','avatar',p.name.slice(0,1)));
+    const meta=el('div','meta');
+    const nameEl=el('div','name',p.name);
+    if(p.running) nameEl.append(el('span','badge','运行中'));
+    meta.append(nameEl);
+    const sub=el('div','sub'); sub.textContent='~/projects/'+p.name+' · '+p.files+' 文件 · '+p.size+' · '+p.mtime;
+    meta.append(sub); item.append(meta);
+    const acts=el('div','acts');
+    acts.append(btn('终端','primary',()=>openTerminal(p.name)));
+    acts.append(btn('导出','',()=>exportProj(p.name)));
+    acts.append(btn('改名','',()=>renameProj(p.name)));
+    acts.append(btn('删除','danger',()=>delProj(p.name)));
+    item.append(acts); list.append(item);
+  }
+}
+async function openTerminal(name){
+  toast('正在拉起网页终端…');
+  const d=await api('/api/terminal',{name});
+  if(d.ok){ window.open(d.url,'_blank'); setTimeout(loadProjects,800); }
+  else toast('启动失败: '+(d.error||'未知错误'));
+}
+async function createProj(){
+  const inp=document.getElementById('newName'); const name=inp.value.trim();
+  if(!name) return toast('请输入项目名称');
+  const d=await api('/api/create',{name});
+  if(d.ok){ inp.value=''; toast('已创建 ~/projects/'+name); loadProjects(); }
+  else toast('创建失败: '+(d.error||'未知错误'));
+}
+document.getElementById('createBtn').addEventListener('click',createProj);
+document.getElementById('newName').addEventListener('keydown',e=>{ if(e.key==='Enter') createProj(); });
+document.getElementById('searchInput').addEventListener('input',renderProjects);
+async function delProj(name){
+  if(!confirm('删除 "'+name+'" ? 会先移入回收站，可恢复。')) return;
+  const d=await api('/api/delete',{name});
+  if(d.ok){ toast('已移入回收站'); loadProjects(); } else toast('删除失败: '+(d.error||''));
+}
+async function renameProj(oldName){
+  const name=prompt('新名称（字母数字开头，仅含字母数字 . _ -）:', oldName);
+  if(!name || name===oldName) return;
+  const d=await api('/api/rename',{old:oldName, name:name.trim()});
+  if(d.ok){ toast('已改名'); loadProjects(); } else toast('改名失败: '+(d.error||''));
+}
+async function exportProj(name){
+  toast('正在打包…');
+  const d=await api('/api/export',{name});
+  if(d.ok) toast('已保存至 Download/'+name+'.zip'); else toast('导出失败: '+(d.error||''));
+}
+async function loadSessions(){
+  const d=await api('/api/sessions');
+  document.getElementById('status').textContent=d.tmux.length+' 活跃 · '+d.history.length+' 历史';
+  const tl=document.getElementById('tmuxList'); tl.textContent='';
+  if(!d.tmux.length) tl.append(el('div','empty','当前没有运行中的后台会话'));
+  for(const t of d.tmux){
+    const item=el('div','item is-running'); item.append(el('div','avatar',t.project.slice(0,1)));
+    const meta=el('div','meta');
+    const nameEl=el('div','name',t.project); nameEl.append(el('span','badge','运行中')); meta.append(nameEl);
+    meta.append(el('div','sub','tmux '+t.session+' · 启动于 '+t.created)); item.append(meta);
+    const acts=el('div','acts');
+    acts.append(btn('终端','primary',()=>openTerminal(t.project)));
+    acts.append(btn('结束','danger',()=>killTmux(t.session))); item.append(acts); listAppend(tl,item);
+  }
+  const sl=document.getElementById('sessList'); sl.textContent='';
+  if(!d.history.length) sl.append(el('div','empty','未检测到本地对话记录文件'));
+  for(const s of d.history){
+    const item=el('div','item'); item.append(el('div','avatar',(s.title||s.name).slice(0,1)));
+    const meta=el('div','meta'); meta.append(el('div','name',s.title||s.name));
+    meta.append(el('div','sub','ID '+String(s.id).slice(0,12)+' · '+s.size+' · '+s.mtime)); item.append(meta);
+    const acts=el('div','acts');
+    acts.append(btn('预览','',()=>{ const p=item.querySelector('pre'); if(p) p.remove();
+      else { const pre=el('pre'); pre.textContent=s.preview||'无文本摘要'; pre.style.gridColumn='1 / -1'; item.append(pre); } }));
+    acts.append(btn('恢复命令','',()=>navigator.clipboard.writeText('agy --resume '+s.id).then(()=>toast('已复制恢复命令'))));
+    acts.append(btn('删除','danger',()=>delSession(s.rel_path))); item.append(acts); listAppend(sl,item);
+  }
+}
+function listAppend(list,item){ list.append(item); }
+async function killTmux(session){
+  if(!confirm('确定终止后台会话 "'+session+'" 吗？')) return;
+  const d=await api('/api/tmux/kill',{session});
+  if(d.ok){ toast('后台进程已关闭'); loadSessions(); } else toast('失败: '+(d.error||''));
+}
+async function delSession(relPath){
+  if(!confirm('确定删除此历史对话记录？')) return;
+  const d=await api('/api/session/delete',{rel_path:relPath});
+  if(d.ok){ toast('记录已清理'); loadSessions(); } else toast('失败: '+(d.error||''));
+}
+async function loadTrash(){
+  const rows=await api('/api/trash');
+  const list=document.getElementById('trashList'); list.textContent='';
+  if(!rows.length){ list.append(el('div','empty','回收站是空的')); return; }
+  for(const r of rows){
+    const item=el('div','item'); item.append(el('div','avatar',r.name.slice(0,1)));
+    const meta=el('div','meta'); meta.append(el('div','name',r.name));
+    meta.append(el('div','sub','删除于 '+r.mtime)); item.append(meta);
+    const acts=el('div','acts');
+    acts.append(btn('恢复','primary',async()=>{ const d=await api('/api/trash/restore',{name:r.name});
+      if(d.ok){ toast('已恢复 '+d.name); loadTrash(); } else toast('恢复失败: '+(d.error||'')); }));
+    item.append(acts); list.append(item);
+  }
+}
+setInterval(()=>{ if(document.hidden) return;
+  const tab=document.querySelector('.tabs button.on').dataset.tab; if(tab==='proj') loadProjects(); },10000);
+loadProjects();
+</script>
+</body>
+</html>
+"""
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("Content-Length 非法")
+        if length < 0 or length > MAX_BODY:
+            raise ValueError("请求体过大")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw or b"{}")
+        except Exception:
+            raise ValueError("请求体不是合法 JSON")
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return data
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/api/projects":
+            self._send_json(list_projects())
+        elif parsed.path == "/api/sessions":
+            self._send_json(list_sessions())
+        elif parsed.path == "/api/trash":
+            self._send_json(list_trash())
+        elif parsed.path == "/api/models":
+            models, err = discover_models()
+            self._send_json({"ok": bool(models), "models": models, "error": err})
+        elif parsed.path == "/api/preset":
+            name = parse_qs(parsed.query).get("name", [""])[0]
+            try:
+                self._send_json({"ok": True, **load_preset(name)})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+        elif parsed.path.startswith("/api/run/") and parsed.path.endswith("/stream"):
+            job_id = parsed.path[len("/api/run/"):-len("/stream")]
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+            if not job:
+                return self._send_json({"ok": False, "error": "作业不存在"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                while True:
+                    try:
+                        ev = job.events.get(timeout=15)
+                    except queue.Empty:
+                        self.wfile.write(b": heartbeat\n\n")
+                        self.wfile.flush()
+                        if job.status != "running":
+                            break
+                        continue
+                    data = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode("utf-8")
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    if ev.get("type") == "done":
+                        break
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        elif parsed.path.startswith("/api/run/"):
+            job_id = parsed.path[len("/api/run/"):]
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+            if not job:
+                return self._send_json({"ok": False, "error": "作业不存在"}, 404)
+            self._send_json({"ok": True, "job_id": job.id, "project": job.project,
+                             "status": job.status, "error": job.error,
+                             "conversation_id": job.conversation_id, "usage": job.usage,
+                             "chars": job._out_len, "dropped": job.dropped,
+                             "output": job.text()[-200000:]})
+        else:
+            self._send_json({"ok": False, "error": "不存在的接口"}, 404)
+
+    def do_POST(self):
+        try:
+            body = self._read_json()
+        except ValueError as e:
+            return self._send_json({"ok": False, "error": str(e)}, 400)
+        try:
+            if self.path == "/api/run/start":
+                job = start_run(body.get("project", ""), body.get("prompt", ""),
+                                body.get("preset") or {}, bool(body.get("continue_last")))
+                return self._send_json({"ok": True, "job_id": job.id})
+            if self.path == "/api/run/cancel":
+                job = cancel_run(body.get("job_id", ""))
+                return self._send_json({"ok": True, "status": job.status})
+            if self.path == "/api/preset/save":
+                preset = save_preset(body.get("name", ""), body.get("preset") or {})
+                return self._send_json({"ok": True, **preset})
+            if self.path == "/api/terminal":
+                name = validate_name(body.get("name", ""))
+                url = ensure_tmux_and_ttyd(name)
+                return self._send_json({"ok": True, "url": url})
+            if self.path == "/api/tmux/kill":
+                sess = body.get("session", "")
+                if not SESSION_RE.match(sess):
+                    return self._send_json({"ok": False, "error": "非法会话名"}, 400)
+                _stop_ttyd(sess[4:])
+                subprocess.run(["tmux", "kill-session", "-t", sess], stderr=subprocess.DEVNULL)
+                return self._send_json({"ok": True})
+            if self.path == "/api/session/delete":
+                rel = body.get("rel_path", "")
+                if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                    return self._send_json({"ok": False, "error": "无效路径"}, 400)
+                target = os.path.abspath(os.path.join(UBUNTU_ROOT, rel))
+                if not target.startswith(os.path.abspath(UBUNTU_ROOT) + os.sep) or not os.path.isfile(target):
+                    return self._send_json({"ok": False, "error": "无效路径"}, 400)
+                os.remove(target)
+                return self._send_json({"ok": True})
+            if self.path == "/api/rename":
+                old = validate_name(body.get("old", ""))
+                new = validate_name(body.get("name", ""))
+                src, dest = os.path.join(PROJECTS_DIR, old), os.path.join(PROJECTS_DIR, new)
+                if not os.path.isdir(src):
+                    return self._send_json({"ok": False, "error": "项目不存在"}, 404)
+                if os.path.exists(dest):
+                    return self._send_json({"ok": False, "error": "目标名称已存在"}, 400)
+                os.rename(src, dest)
+                subprocess.run(["tmux", "rename-session", "-t", f"agy-{old}", f"agy-{new}"],
+                               stderr=subprocess.DEVNULL)
+                return self._send_json({"ok": True})
+            if self.path == "/api/trash/restore":
+                name = restore_from_trash(body.get("name", ""))
+                return self._send_json({"ok": True, "name": name})
+            # 以下接口共用一个项目名
+            name = validate_name(body.get("name", ""))
+            target = os.path.join(PROJECTS_DIR, name)
+            if self.path == "/api/create":
+                if os.path.exists(target):
+                    return self._send_json({"ok": False, "error": "项目已存在"}, 400)
+                os.makedirs(target)
+                return self._send_json({"ok": True})
+            if self.path == "/api/delete":
+                trash_name = move_to_trash(name)
+                _stop_ttyd(name)
+                subprocess.run(["tmux", "kill-session", "-t", f"agy-{name}"], stderr=subprocess.DEVNULL)
+                return self._send_json({"ok": True, "trash": trash_name})
+            if self.path == "/api/export":
+                out = export_project(name)
+                return self._send_json({"ok": True, "path": out})
+            return self._send_json({"ok": False, "error": "不存在的接口"}, 404)
+        except ValueError as e:
+            return self._send_json({"ok": False, "error": str(e)}, 400)
+        except FileNotFoundError as e:
+            return self._send_json({"ok": False, "error": str(e)}, 404)
+        except FileExistsError as e:
+            return self._send_json({"ok": False, "error": str(e)}, 400)
+        except RuntimeError as e:
+            return self._send_json({"ok": False, "error": str(e)}, 500)
+        except Exception as e:
+            return self._send_json({"ok": False, "error": f"服务器错误: {e}"}, 500)
+
+
+def start_web():
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    wake = shutil.which("termux-wake-lock")
+    if wake:
+        subprocess.run([wake], stderr=subprocess.DEVNULL)
+    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), Handler)
+    server.daemon_threads = True
+    url = f"http://{WEB_HOST}:{WEB_PORT}"
+    print(f"AGY-MGR 已启动: {url}")
+    print("项目目录: ~/projects/ (Ubuntu 内)")
+    print("删除的项目在回收站, 可在面板恢复; Ctrl+C 停止")
+    if os.environ.get("AGY_MGR_AUTO_OPEN") == "1":
+        threading.Timer(0.6, lambda: subprocess.run(["termux-open-url", url], check=False)).start()
+
+    def _shutdown(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n正在关闭…")
+    finally:
+        server.shutdown()
+        server.server_close()
+        for _jid, _job in list(_jobs.items()):
+            if _job.status == "running":
+                try:
+                    cancel_run(_jid)
+                except Exception:
+                    pass
+        stop_all_ttyd()
+        if shutil.which("termux-wake-unlock"):
+            subprocess.run(["termux-wake-unlock"], stderr=subprocess.DEVNULL)
+        print("WebUI 与网页终端服务已关闭。")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("web", "ui"):
+        start_web()
+    elif args[0] == "ls":
+        for p in list_projects():
+            status = "[运行中]" if p["running"] else ""
+            print(f"- {p['name']:<18} {status:<8} {p['files']} 文件 | {p['size']:<10} | {p['mtime']}")
+    elif args[0] == "new" and len(args) > 1:
+        try:
+            name = validate_name(args[1])
+        except ValueError as e:
+            print(f"错误: {e}"); return 1
+        target = os.path.join(PROJECTS_DIR, name)
+        if os.path.exists(target):
+            print(f"错误: ~/projects/{name} 已存在"); return 1
+        os.makedirs(target)
+        print(f"已创建项目: ~/projects/{name}")
+    elif args[0] == "rm" and len(args) > 1:
+        try:
+            name = validate_name(args[1])
+        except ValueError as e:
+            print(f"错误: {e}"); return 1
+        if "--force" not in args and sys.stdin.isatty():
+            ans = input(f"删除 ~/projects/{name} ? 会先移入回收站 (y/N): ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("已取消"); return 0
+        try:
+            trash_name = move_to_trash(name)
+        except FileNotFoundError:
+            print("错误: 项目不存在"); return 1
+        _stop_ttyd(name)
+        subprocess.run(["tmux", "kill-session", "-t", f"agy-{name}"], stderr=subprocess.DEVNULL)
+        print(f"已移入回收站: {trash_name}")
+    elif args[0] == "zip" and len(args) > 1:
+        try:
+            out = export_project(args[1])
+        except Exception as e:
+            print(f"错误: {e}"); return 1
+        print(f"已打包导出至: {out}")
+    elif args[0] == "trash":
+        for t in list_trash():
+            print(f"- {t['name']}  {t['mtime']}")
+    elif args[0] == "restore" and len(args) > 1:
+        try:
+            name = restore_from_trash(args[1])
+        except Exception as e:
+            print(f"错误: {e}"); return 1
+        print(f"已恢复: ~/projects/{name}")
+    else:
+        print("用法: agy-mgr [web|ls|new <名称>|rm <名称>|zip <名称>|trash|restore <回收站名>]")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,40 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# agy (fixed) - 进入 ~/projects/<项目> 的 agy 会话
+# 用法: agy [项目名] [传给 agy 的参数...]
+#   agy demo            进入 demo 项目, 直接开 agy
+#   agy demo --help     进入 demo 项目, 并把 --help 传给 agy
+# 修复: 项目名严格白名单校验; 不再把项目名拼进 shell 字符串;
+#       tmux / proot 全部用 argv 调用, 参数用 %q 转义后才进内层 bash -c
+set -u
+PROJECT="${1:-my-project}"
+shift || true
+
+# 白名单: 字母数字开头, 仅含字母数字 . _ - , 长度 1-64
+if ! [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+  echo "错误: 非法项目名 '$PROJECT' (只允许字母数字开头, 仅含字母数字 . _ -)" >&2
+  exit 1
+fi
+SESSION="agy-${PROJECT}"
+
+for cmd in tmux proot-distro; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "错误: 缺少依赖 $cmd" >&2; exit 1
+  fi
+done
+
+if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+  # 内层命令只由两部分组成: 安全的项目名 + 逐个 %q 转义过的 agy 参数
+  printf -v quoted_proj '%q' "$PROJECT"
+  inner="export PATH=\"\$HOME/.local/bin:\$HOME/.antigravity/bin:\$PATH\"; mkdir -p ~/projects/${quoted_proj} && cd ~/projects/${quoted_proj} && exec agy"
+  if [ "$#" -gt 0 ]; then
+    printf -v quoted_args '%q ' "$@"
+    inner+=" ${quoted_args}"
+  fi
+  tmux new-session -d -s "$SESSION" proot-distro login ubuntu -- bash -c "$inner"
+fi
+
+if [ -n "${TMUX:-}" ]; then
+  exec tmux switch-client -t "$SESSION"
+else
+  exec tmux attach-session -t "$SESSION"
+fi
