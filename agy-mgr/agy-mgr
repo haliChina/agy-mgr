@@ -430,6 +430,151 @@ def save_preset(name, preset):
     return out
 
 
+# ---- v3: 用量统计、运行记录、工具时间线 ----
+_USAGE_KEYS = {
+    "input": ("input_tokens", "inputTokens", "prompt_tokens", "input"),
+    "output": ("output_tokens", "outputTokens", "completion_tokens", "output"),
+    "cached": ("cached_tokens", "cachedTokens", "cache_read_input_tokens", "cacheRead", "cache_read"),
+    "total": ("total_tokens", "totalTokens", "total"),
+}
+MAX_RUN_RECORDS = 50
+
+# 持久化锁：用量文件与运行记录文件的所有读-改-写（累加/upsert/删除/清空）
+# 与读路径共用同一把 RLock，堵住并发落盘竞态；RLock 允许 load 后立即写的嵌套调用。
+_persist_lock = threading.RLock()
+
+
+def _usage_num(v):
+    """数字字符串会被解析（如 "1200"→1200）；非数字字符串、负数、NaN/inf、布尔一律按 0 计."""
+    if isinstance(v, bool):
+        return 0
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return 0
+    if n < 0 or n != n or n in (float("inf"), float("-inf")):
+        return 0
+    return int(n)
+
+
+def normalize_usage(raw):
+    """agy 各版本 usage 键名不统一, 做防御性归一化; 缺失的键按 0 计."""
+    out = {"input": 0, "output": 0, "cached": 0, "total": 0}
+    if not isinstance(raw, dict):
+        return out
+    for field, keys in _USAGE_KEYS.items():
+        for k in keys:
+            if k in raw:
+                out[field] = _usage_num(raw[k])
+                break
+    return out
+
+
+def _present_usage(raw):
+    """只返回本次事件里实际出现的 usage 字段（归一化后）；缺失字段不参与统计，
+    避免把“没带某字段”误算成 0 而扰动回落判断。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for field, keys in _USAGE_KEYS.items():
+        for k in keys:
+            if k in raw:
+                out[field] = _usage_num(raw[k])
+                break
+    return out
+
+
+def _atomic_write_json(path, data):
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _usage_path(name):
+    return os.path.join(PROJECTS_DIR, validate_name(name), ".agy-mgr-usage.json")
+
+
+def load_usage(name):
+    path = _usage_path(name)  # validate_name 的 ValueError 不吞：非法项目名应由路由返回 400
+    with _persist_lock:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                raise ValueError("not dict")
+            return {"input": _usage_num(d.get("input")), "output": _usage_num(d.get("output")),
+                    "cached": _usage_num(d.get("cached")), "runs": _usage_num(d.get("runs")),
+                    "updated_at": str(d.get("updated_at") or "")}
+        except Exception:
+            return {"input": 0, "output": 0, "cached": 0, "runs": 0, "updated_at": ""}
+
+
+def _accumulate_usage(name, usage):
+    """运行结束时把本次 usage 累加进项目累计; 写盘失败也不影响运行结果.
+    读-改-写全程持 _persist_lock，防止并发结束的作业互相覆盖。"""
+    try:
+        with _persist_lock:
+            cur = load_usage(name)
+            for k in ("input", "output", "cached"):
+                cur[k] += _usage_num((usage or {}).get(k))
+            cur["runs"] += 1
+            cur["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            os.makedirs(os.path.dirname(_usage_path(name)), exist_ok=True)
+            _atomic_write_json(_usage_path(name), cur)
+    except Exception:
+        pass
+
+
+def _runs_path(name):
+    return os.path.join(PROJECTS_DIR, validate_name(name), ".agy-mgr-runs.json")
+
+
+def load_runs(name):
+    """损坏的 JSON 按空列表处理, 不让一次读失败影响运行."""
+    path = _runs_path(name)  # validate_name 的 ValueError 不吞：非法项目名应由路由返回 400
+    with _persist_lock:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return [r for r in d if isinstance(r, dict)] if isinstance(d, list) else []
+        except Exception:
+            return []
+
+
+def _upsert_run_record(name, record):
+    try:
+        with _persist_lock:
+            rows = [r for r in load_runs(name) if r.get("id") != record["id"]]
+            rows.insert(0, record)
+            os.makedirs(os.path.dirname(_runs_path(name)), exist_ok=True)
+            _atomic_write_json(_runs_path(name), rows[:MAX_RUN_RECORDS])
+    except Exception:
+        pass
+
+
+def delete_run_record(name, rid):
+    try:
+        with _persist_lock:
+            rows = load_runs(name)
+            kept = [r for r in rows if str(r.get("id") or "").lower() != rid.lower()]
+            if len(kept) == len(rows):
+                return False
+            _atomic_write_json(_runs_path(name), kept)
+            return True
+    except Exception:
+        return False
+
+
+def clear_run_records(name):
+    try:
+        with _persist_lock:
+            os.makedirs(os.path.dirname(_runs_path(name)), exist_ok=True)
+            _atomic_write_json(_runs_path(name), [])
+    except Exception:
+        pass
+
+
 def _agy_base_override():
     cmd = os.environ.get("AGY_MGR_AGY_CMD", "").strip()
     return shlex.split(cmd) if cmd else None
@@ -513,10 +658,21 @@ class RunJob:
         self.dropped = 0
         self.lines = 0
         self.conversation_id = preset.get("conversation_id") or ""
-        self.usage = {}
+        self.usage = {"input": 0, "output": 0, "cached": 0, "total": 0}
+        # v3.1 usage 口径：同时维护 max（累计口径）与 sum（增量口径，各事件值直接求和）
+        self._usage_max = {"input": 0, "output": 0, "cached": 0, "total": 0}
+        self._usage_sum = {"input": 0, "output": 0, "cached": 0, "total": 0}
+        self._usage_last = {}   # field -> 上次见到的值（只记本次事件里实际出现的字段）
+        self._usage_fell_back = False  # 任一字段后到的值小于之前见到的值
+        self._usage_result = None      # result 事件的 usage（与累计口径一致时才权威）
+        self._usage_final = None       # result 定出最终值后锁定
+        self.tools = []  # [{name, status, started_at(monotonic), duration_ms, detail}]
         self.error = ""
         self._delta_chars = 0
         self._lock = threading.Lock()
+        self._recorded = False
+        self._usage_flushed = False
+        self.cancel_requested = False
 
     def _emit(self, kind, **kw):
         try:
@@ -548,12 +704,170 @@ class RunJob:
         with self._lock:
             return "".join(self._out)
 
+    def _observe_usage(self, present):
+        """把一次 usage 事件记入 max/sum/last。usage_sum 是“增量口径”下的
+        各事件上报值直接求和：若某版本 agy 每步只报当步用量，真实合计就是各步之和。
+        注意：按 delta=max(0, 当前-上次) 求和会在增量口径下漏数——审查的 fake-agy2
+        三步 100/200/150 按该式只得 100+100+0=200，而真实合计是 450；
+        所以 sum 在此取各事件值直接相加；回落判断仍用“后值 < 前值”。"""
+        for k, v in present.items():
+            last = self._usage_last.get(k)
+            if last is not None and v < last:
+                self._usage_fell_back = True
+            self._usage_sum[k] += v
+            if v > self._usage_max[k]:
+                self._usage_max[k] = v
+            self._usage_last[k] = v
+
+    def _compute_final_usage(self):
+        """结束时定最终值，优先级：(1) result usage 一致（各字段都不小于
+        result 到达前见过的最大值，即符合“最终累计值”的样子）→ 以 result 为准，
+        缺失字段按回落与否取 sum 或 max；(2) 任一字段回落过 → 用 usage_sum；
+        (3) 否则用 usage_max。"""
+        if self._usage_result is not None:
+            final = {}
+            for k in ("input", "output", "cached", "total"):
+                if k in self._usage_result:
+                    final[k] = self._usage_result[k]
+                elif self._usage_fell_back:
+                    final[k] = self._usage_sum[k]
+                else:
+                    final[k] = self._usage_max[k]
+            return final
+        if self._usage_fell_back:
+            return dict(self._usage_sum)
+        return dict(self._usage_max)
+
+    def set_usage(self, raw):
+        """step_update 的 usage：直播用 usage_max 做当前最优估计。"""
+        present = _present_usage(raw)
+        if not present:
+            return
+        with self._lock:
+            self._observe_usage(present)
+            if self._usage_final is None:
+                self.usage = dict(self._usage_max)
+
+    def set_result_usage(self, raw):
+        """result 的 usage：按策略定最终值并锁定，直播随即切到最终值。"""
+        present = _present_usage(raw)
+        if not present:
+            return
+        with self._lock:
+            consistent = all(v >= self._usage_max[k] for k, v in present.items())
+            self._observe_usage(present)
+            if consistent:
+                self._usage_result = dict(present)
+            self._usage_final = self._compute_final_usage()
+            self.usage = dict(self._usage_final)
+
+    def _public_tool(self, t):
+        return {"name": t["name"], "status": t["status"],
+                "duration_ms": t["duration_ms"], "detail": t["detail"]}
+
+    def note_tool(self, name, detail="", done=False):
+        """工具时间线: 新工具开始时把之前未结束的 running 项标为 done;
+        state 含完成语义时把同名 running 项标为 done. 每次变更发一个带 index 的 tool 事件."""
+        name = str(name)[:80]
+        detail = str(detail or "")[:500]
+        now = time.monotonic()
+        with self._lock:
+            running_idx = None
+            for i, t in enumerate(self.tools):
+                if t["name"] == name and t["status"] == "running":
+                    running_idx = i
+                    break
+            if done:
+                if running_idx is not None:
+                    t = self.tools[running_idx]
+                    t["status"] = "done"
+                    t["duration_ms"] = int((now - t["started_at"]) * 1000)
+                    if detail:
+                        t["detail"] = detail
+                    self._emit("tool", index=running_idx, item=self._public_tool(t), text=name)
+                else:
+                    # 只有 completion 事件、没有前置 start：新建一条已完成项，
+                    # 否则这条工具调用会整条丢失（SSE/快照/记录都看不到）。
+                    self.tools.append({"name": name, "status": "done", "started_at": now,
+                                       "duration_ms": 0, "detail": detail})
+                    idx = len(self.tools) - 1
+                    self._emit("tool", index=idx, item=self._public_tool(self.tools[idx]), text=name)
+                return
+            for i, t in enumerate(self.tools):
+                if t["status"] == "running" and t["name"] != name:
+                    t["status"] = "done"
+                    t["duration_ms"] = int((now - t["started_at"]) * 1000)
+                    self._emit("tool", index=i, item=self._public_tool(t), text=t["name"])
+            if running_idx is None:
+                self.tools.append({"name": name, "status": "running", "started_at": now,
+                                   "duration_ms": None, "detail": detail})
+                running_idx = len(self.tools) - 1
+            elif detail:
+                self.tools[running_idx]["detail"] = detail
+            self._emit("tool", index=running_idx, item=self._public_tool(self.tools[running_idx]), text=name)
+
+    def finalize_tools(self):
+        """result 到达 / 作业结束时, 把所有还在 running 的工具项收尾为 done."""
+        now = time.monotonic()
+        with self._lock:
+            for i, t in enumerate(self.tools):
+                if t["status"] == "running":
+                    t["status"] = "done"
+                    t["duration_ms"] = int((now - t["started_at"]) * 1000)
+                    self._emit("tool", index=i, item=self._public_tool(t), text=t["name"])
+
+    def snapshot(self):
+        """状态查询用: 锁内一次性快照 usage/tools/状态, 避免读到一半被改."""
+        with self._lock:
+            return {"job_id": self.id, "project": self.project, "status": self.status,
+                    "error": self.error, "conversation_id": self.conversation_id,
+                    "usage": dict(self.usage),
+                    "tools": [self._public_tool(t) for t in self.tools],
+                    "chars": self._out_len, "dropped": self.dropped}
+
     def finish(self, status, error=""):
-        self.status = status
-        self.error = error
-        self.ended = time.time()
+        if getattr(self, "cancel_requested", False) and status != "cancelled":
+            status, error = "cancelled", "已取消"
+        with self._lock:
+            if self.status == "cancelled" and status != "cancelled":
+                # 取消后 run 线程的 error finish 可能后到, 不覆盖已取消的状态与记录
+                return
+            self.status = status
+            self.error = error
+            self.ended = time.time()
+            usage = self._compute_final_usage()
+            self.usage = dict(usage)
+            self._recorded = True
+            flush_usage = not self._usage_flushed
+            self._usage_flushed = True
+        self.finalize_tools()
+        with self._lock:
+            tools = [self._public_tool(t) for t in self.tools]
+        # 先落盘 (用量累计 + 运行记录), 再发 done 事件: 前端收到 done 就去拉
+        # /api/usage 和 /api/runs, 落盘晚于 done 会读到旧数据.
+        # 运行记录: 按 job id 去重 upsert (取消时 thread 的 error finish 与
+        # handler 的 cancelled finish 可能各调一次, 后一次覆盖前一次);
+        # 用量累计只做一次, 避免重复累加.
+        record = {
+            "id": self.id[:8],
+            "started_at": datetime.fromtimestamp(self.started).isoformat(timespec="seconds"),
+            "ended_at": datetime.fromtimestamp(self.ended).isoformat(timespec="seconds"),
+            "duration_ms": int((self.ended - self.started) * 1000),
+            "model": self.preset.get("model") or "",
+            "effort": self.preset.get("effort") or "",
+            "mode": self.preset.get("mode") or "",
+            "status": status,
+            "prompt": self.prompt[:2000],
+            "response": self.text()[:8000],
+            "usage": usage,
+            "tools": [{"name": t["name"], "duration_ms": t["duration_ms"]} for t in tools],
+            "conversation_id": self.conversation_id,
+        }
+        if flush_usage:
+            _accumulate_usage(self.project, usage)
+        _upsert_run_record(self.project, record)
         self._emit("done", status=status, error=error,
-                   conversation_id=self.conversation_id, usage=self.usage,
+                   conversation_id=self.conversation_id, usage=usage,
                    dropped=self.dropped)
 
 
@@ -629,7 +943,8 @@ def _run_job_thread(job):
                         if res.get("conversation_id"):
                             job.conversation_id = str(res["conversation_id"])
                         if res.get("usage"):
-                            job.usage = res["usage"]
+                            job.set_result_usage(res["usage"])
+                        job.finalize_tools()
                         if job._delta_chars == 0 and res.get("response"):
                             job.append_text(str(res["response"]))
                         if res.get("error"):
@@ -640,11 +955,23 @@ def _run_job_thread(job):
                         if su.get("text_delta"):
                             job._delta_chars += len(str(su["text_delta"]))
                             job.append_text(str(su["text_delta"]))
-                        if su.get("tool_info"):
-                            ti = su["tool_info"]
-                            job._emit("tool", text=str(ti.get("name") or ti)[:200])
                         if su.get("usage"):
-                            job.usage = su["usage"]
+                            job.set_usage(su["usage"])
+                        tool_name = su.get("tool_name")
+                        ti = su.get("tool_info")
+                        if tool_name or ti:
+                            if isinstance(ti, dict):
+                                nm = tool_name or ti.get("name") or ""
+                                detail = json.dumps(ti, ensure_ascii=False)[:500]
+                            else:
+                                nm = tool_name or str(ti or "")
+                                detail = str(ti or "")[:500]
+                            if nm:
+                                state = str(su.get("state") or su.get("status") or "").lower()
+                                if state and any(s in state for s in ("completed", "done", "success", "finished")):
+                                    job.note_tool(nm, detail, done=True)
+                                else:
+                                    job.note_tool(nm, detail)
                 elif ev == "init":
                     init = obj.get("init") or {}
                     if isinstance(init, dict) and init.get("model"):
@@ -658,13 +985,19 @@ def _run_job_thread(job):
             rc = job.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_job_proc(job)
-            job.finish("timeout", f"超过 {timeout} 秒外部超时, 已杀掉进程")
+            if job.cancel_requested:
+                job.finish("cancelled", "已取消")
+            else:
+                job.finish("timeout", f"超过 {timeout} 秒外部超时, 已杀掉进程")
             return
         if rc != 0 and not job.text().strip() and not stream_json_ok:
             err = (job.error or "").strip()
             job.finish("error", f"agy 退出码 {rc}" + (f": {err}" if err else " (可能是不支持 --output-format 的旧版本, 试试在终端里跑 agy --version)"))
             return
-        job.finish("done" if rc == 0 else "error", "" if rc == 0 else f"agy 退出码 {rc}")
+        if job.cancel_requested:
+            job.finish("cancelled", "已取消")
+        else:
+            job.finish("done" if rc == 0 else "error", "" if rc == 0 else f"agy 退出码 {rc}")
     except Exception as e:
         _kill_job_proc(job)
         job.finish("error", str(e))
@@ -729,6 +1062,7 @@ def cancel_run(job_id):
         job = _jobs.get(job_id)
     if not job:
         raise FileNotFoundError("作业不存在")
+    job.cancel_requested = True
     if job.status == "running":
         _kill_job_proc(job)
         job.finish("cancelled", "已取消")
@@ -827,7 +1161,16 @@ HTML_PAGE = """<!DOCTYPE html>
   #runOut{border:none;border-radius:0;background:transparent;padding:14px 16px;
     font:12.5px/1.7 var(--mono);color:#d6dae0;white-space:pre-wrap;word-break:break-word;
     height:52vh;min-height:280px;overflow:auto}
-  #runMeta{color:var(--dim);font:12px var(--mono);margin:10px 2px 0}
+  #runMeta{color:var(--dim);font:12px var(--mono);margin:10px 2px 0;white-space:pre-line}
+  .badge.err{color:var(--danger);border-color:rgba(242,85,90,.35);background:rgba(242,85,90,.08)}
+  #runTools .trow{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+  #runTools .tstat{font:700 11px var(--mono);color:var(--dim);flex:none}
+  #runTools .tstat.done{color:var(--ok)}
+  #runTools .tname{font-weight:700;color:var(--text)}
+  #runTools .tdur{font:11px var(--mono);color:var(--dim2)}
+  #runTools details{flex-basis:100%;font-size:12px;color:var(--dim)}
+  #runTools summary{cursor:pointer}
+  #runTools .tnote{color:var(--dim2);font-size:11.5px}
   #runTools{font-size:12.5px;color:var(--dim)}
   #runTools div{padding:7px 2px;border-bottom:1px solid var(--line)}
   #runTools div:last-child{border-bottom:none}
@@ -852,7 +1195,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <header><div class="wrap">
   <div class="top-inner">
     <div class="brand"><div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 113" width="38" height="38" role="img" aria-label="Google Antigravity"><g clip-path="url(#clip0_6001_463)"><path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="#3186FF"></path><mask id="mask0_6001_463" maskUnits="userSpaceOnUse" x="13" y="18" width="85" height="78" style="mask-type: alpha;"><path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="black"></path></mask><g mask="url(#mask0_6001_463)"><g filter="url(#filter0_f_6001_463)"><ellipse cx="22.7873" cy="26.8098" rx="22.7873" ry="26.8098" transform="matrix(-0.112784 0.99362 -0.99362 -0.112781 66.2473 -15.5344)" fill="#FFE432"></ellipse></g><g filter="url(#filter1_f_6001_463)"><ellipse cx="96.491" cy="35.1231" rx="29.5007" ry="30.1492" transform="rotate(76.9243 96.491 35.1231)" fill="#FC413D"></ellipse></g><g filter="url(#filter2_f_6001_463)"><ellipse cx="9.02988" cy="41.6647" rx="30.832" ry="39.9417" transform="rotate(74.1257 9.02988 41.6647)" fill="#00B95C"></ellipse></g><g filter="url(#filter3_f_6001_463)"><ellipse cx="9.02988" cy="41.6647" rx="30.832" ry="39.9417" transform="rotate(74.1257 9.02988 41.6647)" fill="#00B95C"></ellipse></g><g filter="url(#filter4_f_6001_463)"><ellipse cx="11.2212" cy="42.8915" rx="30.22" ry="33.2695" transform="rotate(45.6065 11.2212 42.8915)" fill="#00B95C"></ellipse></g><g filter="url(#filter5_f_6001_463)"><ellipse cx="75.7546" cy="104.822" rx="29.0177" ry="27.943" transform="rotate(76.9243 75.7546 104.822)" fill="#3186FF"></ellipse></g><g filter="url(#filter6_f_6001_463)"><ellipse cx="33.5661" cy="35.4043" rx="33.5661" ry="35.4043" transform="matrix(-0.409539 0.912293 -0.912294 -0.409537 101.25 -15.1674)" fill="#FBBC04"></ellipse></g><g filter="url(#filter7_f_6001_463)"><path d="M2.56802 149.695C-15.8116 142.48 15.5987 83.1163 23.4093 63.2203C31.22 43.3244 52.4514 33.0447 70.831 40.26C89.2107 47.4753 110.996 87.2162 103.185 107.112C95.3742 127.008 20.9477 156.91 2.56802 149.695Z" fill="#3186FF"></path></g><g filter="url(#filter8_f_6001_463)"><path d="M113.934 75.8079C109.013 81.5509 96.1724 78.6224 85.253 69.2667C74.3335 59.911 69.4704 47.6711 74.391 41.928C79.3116 36.185 92.1525 39.1136 103.072 48.4692C113.991 57.8249 118.855 70.0648 113.934 75.8079Z" fill="#749BFF"></path></g><g filter="url(#filter9_f_6001_463)"><ellipse cx="92.611" cy="23.7962" rx="44.2411" ry="27.5016" transform="rotate(34.0763 92.611 23.7962)" fill="#FC413D"></ellipse></g><g filter="url(#filter10_f_6001_463)"><ellipse cx="23.4949" cy="29.5887" rx="23.7071" ry="13.7869" transform="rotate(112.516 23.4949 29.5887)" fill="#FFEE48"></ellipse></g></g></g><defs><filter id="filter0_f_6001_463" x="2.49348" y="-26.5423" width="69.0899" height="61.2525" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="3.89034" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter1_f_6001_463" x="28.7524" y="-32.0333" width="135.477" height="134.313" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="18.8078" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter2_f_6001_463" x="-62.2884" y="-21.9253" width="142.637" height="127.18" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter3_f_6001_463" x="-62.2884" y="-21.9253" width="142.637" height="127.18" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter4_f_6001_463" x="-52.5697" y="-20.8346" width="127.582" height="127.452" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.9884" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter5_f_6001_463" x="17.3619" y="45.4646" width="116.786" height="118.715" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="15.1937" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter6_f_6001_463" x="-7.44765" y="-60.4737" width="125.303" height="122.858" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="13.7698" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter7_f_6001_463" x="-27.7086" y="13.3597" width="157.119" height="162.029" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="12.297" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter8_f_6001_463" x="50.4638" y="16.981" width="87.3973" height="83.7738" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="11.0036" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter9_f_6001_463" x="34.2604" y="-28.457" width="116.701" height="104.506" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="9.29385" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><filter id="filter10_f_6001_463" x="-15.1522" y="-15.9493" width="77.2941" height="91.076" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur stdDeviation="11.5027" result="effect1_foregroundBlur_6001_463"></feGaussianBlur></filter><clipPath id="clip0_6001_463"><rect width="869" height="113" fill="white"></rect></clipPath></defs></svg></div><div><h1>AGY<span>-MGR</span></h1><p>Antigravity &middot; Termux</p></div></div>
-    <div class="head-right"><span class="status" id="status">加载中…</span><span class="ver">v2</span></div>
+    <div class="head-right"><span class="status" id="status">加载中…</span><span class="ver">v3</span></div>
   </div>
   <nav class="tabs">
     <button id="tab-proj" class="on" data-tab="proj">项目</button>
@@ -905,6 +1248,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="runMeta">未运行</div>
     </div>
     <div class="sec">工具调用</div><div id="runTools"></div>
+    <div class="sec">运行记录</div><div class="list" id="runList"></div>
   </section>
   <section id="view-sess" hidden>
     <div class="sec">运行中的 TMUX</div><div class="list" id="tmuxList"></div>
@@ -940,16 +1284,17 @@ function switchTab(tab){
 }
 // ---- 运行页：流式输出 + 防卡死渲染 ----
 let runES=null, runBuf='', runShown=0, runDroppedNote=false, runTimer=null, runJobId=null, runToolCount=0;
+let runUsage={}, runTotal={}, runSecs=null, runStartTime=0, runToolDropped=0;
 async function loadRunTab(){
   if(!allProjects.length) await loadProjects();
   const sel=document.getElementById('runProject'); const cur=sel.value;
   sel.textContent='';
   for(const p of allProjects){ const o=document.createElement('option'); o.value=p.name; o.textContent=p.name; sel.append(o); }
   if(cur) sel.value=cur;
-  if(sel.value) loadPreset(sel.value);
+  if(sel.value){ loadPreset(sel.value); loadRuns(sel.value); loadUsageTotal(sel.value); }
   loadModels();
 }
-document.getElementById('runProject').addEventListener('change',e=>loadPreset(e.target.value));
+document.getElementById('runProject').addEventListener('change',e=>{ loadPreset(e.target.value); loadRuns(e.target.value); loadUsageTotal(e.target.value); });
 async function loadModels(){
   const d=await api('/api/models');
   const dl=document.getElementById('modelList'); dl.textContent='';
@@ -966,6 +1311,21 @@ async function loadPreset(name){
   document.getElementById('runAllowEdits').checked=!!d.allow_edits;
   document.getElementById('runTimeout').value=String(d.timeout||300);
 }
+function fmtNum(n){ return (Number(n)||0).toLocaleString('en-US'); }
+function runMetaText(){
+  const base=(runJobId?('作业 '+runJobId+' · '):'') + runBuf.length+' 字符 · '+(runBuf.split('\\n').length-1)+' 行';
+  const u=runUsage||{}, t=runTotal||{};
+  const hasU=(u.input||u.output||u.cached||u.total), hasT=(t.runs||t.input||t.output||t.cached);
+  if(!hasU && !hasT) return base;
+  let line2='';
+  if(hasU) line2+='本次 输入 '+fmtNum(u.input)+' · 输出 '+fmtNum(u.output)+' · 缓存 '+fmtNum(u.cached)+(runSecs!=null?' · 耗时 '+runSecs+' 秒':'');
+  if(hasT){ if(line2) line2+='\\n'; line2+='累计 输入 '+fmtNum(t.input)+' · 输出 '+fmtNum(t.output)+' · 缓存 '+fmtNum(t.cached)+' · 共 '+fmtNum(t.runs)+' 次'; }
+  return base+'\\n'+line2;
+}
+async function loadUsageTotal(name){
+  if(!name) return; const d=await api('/api/usage?name='+encodeURIComponent(name));
+  if(d.ok){ runTotal=d; runFlush(); }
+}
 function runFlush(){
   const pre=document.getElementById('runOut');
   const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 120;
@@ -973,9 +1333,101 @@ function runFlush(){
   if(shown.length>200000){ shown='[已截断，只显示最近 200KB]\\n'+shown.slice(-200000); }
   pre.textContent=shown;
   if(nearBottom) pre.scrollTop=pre.scrollHeight;
-  const meta=(runJobId?('作业 '+runJobId+' · '):'') + runBuf.length+' 字符 · '+(runBuf.split('\\n').length-1)+' 行';
+  const meta=runMetaText();
   document.getElementById('runMeta').textContent=meta;
-  const top=document.getElementById('runMetaTop'); if(top) top.textContent=meta;
+  const top=document.getElementById('runMetaTop'); if(top) top.textContent=meta.split('\\n')[0];
+}
+// ---- v3: 工具时间线行（按 index 原地更新，超 50 行丢最旧） ----
+function capToolRows(){
+  const box=document.getElementById('runTools');
+  const rows=box.querySelectorAll(':scope > div:not(.tnote)');
+  if(rows.length>50){ const drop=rows.length-50;
+    for(let i=0;i<drop;i++) rows[i].remove();
+    runToolDropped+=drop;
+    let note=box.querySelector('.tnote');
+    if(!note){ note=el('div','tnote'); box.prepend(note); }
+    note.textContent='已丢弃最早的 '+runToolDropped+' 条工具记录，只保留最近 50 条';
+  }
+}
+function updateToolRow(index, item){
+  const box=document.getElementById('runTools');
+  let row=null;
+  if(index!==undefined && index!==null) row=box.querySelector('[data-idx="'+index+'"]');
+  if(!row && index!==undefined && index!==null){
+    // 行已被 cap 丢弃后，同 index 的迟到更新不再建行（会打乱顺序）：
+    // 只更新仍在显示范围内的行。
+    let min=null;
+    box.querySelectorAll('[data-idx]').forEach(function(r){ const v=parseInt(r.dataset.idx,10); if(!isNaN(v) && (min===null || v<min)) min=v; });
+    if(min!==null && index<min) return;
+  }
+  if(!row){ row=el('div','trow'); if(index!==undefined && index!==null) row.dataset.idx=String(index);
+    row.append(el('span','tstat','进行中')); row.append(el('span','tname',item.name||'工具'));
+    row.append(el('span','tdur','')); box.append(row); }
+  const st=row.querySelector('.tstat'), nm=row.querySelector('.tname'), du=row.querySelector('.tdur');
+  st.textContent=item.status==='done'?'完成':'进行中'; st.classList.toggle('done', item.status==='done');
+  nm.textContent=item.name||'工具';
+  du.textContent=(item.duration_ms===undefined||item.duration_ms===null)?'':(item.duration_ms>=1000?(item.duration_ms/1000).toFixed(1)+' 秒':item.duration_ms+' 毫秒');
+  let det=row.querySelector('details');
+  if(item.detail){ if(!det){ det=document.createElement('details');
+      const sm=document.createElement('summary'); sm.textContent='详情'; det.append(sm);
+      const dv=document.createElement('div'); dv.textContent=item.detail; det.append(dv); row.append(det); }
+    else det.querySelector('div').textContent=item.detail; }
+  else if(det) det.remove();
+  capToolRows();
+}
+function appendToolLine(text){
+  const box=document.getElementById('runTools');
+  const div=el('div'); div.textContent=text; box.append(div); capToolRows();
+}
+// ---- v3: 运行记录 ----
+async function loadRuns(name){
+  if(!name) return; const d=await api('/api/runs?name='+encodeURIComponent(name));
+  renderRuns(d.ok?d.runs:[]);
+}
+function renderRuns(rows){
+  const list=document.getElementById('runList'); list.textContent='';
+  if(!rows.length){ list.append(el('div','empty','暂无运行记录')); return; }
+  const project=document.getElementById('runProject').value;
+  for(const r of rows){
+    const item=el('div','item');
+    item.append(el('div','avatar',(r.model||'R').slice(0,1)));
+    const meta=el('div','meta');
+    const nameEl=el('div','name',(r.started_at||'').replace('T',' ').slice(0,19)+' · '+(r.model||'默认模型'));
+    nameEl.append(el('span','badge'+(r.status==='done'?'':' err'), r.status==='done'?'完成':r.status==='cancelled'?'已取消':r.status==='timeout'?'超时':'失败'));
+    meta.append(nameEl);
+    const u=r.usage||{};
+    const sub=el('div','sub');
+    sub.textContent='输入 '+fmtNum(u.input)+' · 输出 '+fmtNum(u.output)+' · 缓存 '+fmtNum(u.cached)+' · '+(r.duration_ms>=1000?(r.duration_ms/1000).toFixed(1)+' 秒':(r.duration_ms||0)+' 毫秒')+' · 提示: '+(r.prompt||'').slice(0,60);
+    meta.append(sub); item.append(meta);
+    if(r.response){ const det=document.createElement('details');
+      const sm=document.createElement('summary'); sm.textContent='查看回复'; det.append(sm);
+      const pre=el('pre'); pre.textContent=r.response; det.append(pre);
+      det.style.gridColumn='1 / -1'; item.append(det); }
+    const acts=el('div','acts');
+    acts.append(btn('续聊','primary',()=>resumeRun(project, r)));
+    acts.append(btn('删除','danger',()=>deleteRun(project, r.id)));
+    item.append(acts); list.append(item);
+  }
+}
+async function resumeRun(project, r){
+  if(!project || !r.conversation_id) return toast('这条记录没有会话 id，无法续聊');
+  const d=await api('/api/preset/save',{name:project, preset:{
+    model:document.getElementById('runModel').value.trim(),
+    effort:document.getElementById('runEffort').value,
+    mode:document.getElementById('runMode').value,
+    sandbox:document.getElementById('runSandbox').checked,
+    allow_edits:document.getElementById('runAllowEdits').checked,
+    timeout:parseInt(document.getElementById('runTimeout').value,10),
+    conversation_id:r.conversation_id}});
+  if(!d.ok) return toast('续聊失败: '+(d.error||''));
+  document.getElementById('runContinue').checked=true;
+  document.getElementById('runPrompt').focus();
+  toast('已载入上次会话，输入提示后点运行即可续聊');
+}
+async function deleteRun(project, id){
+  if(!confirm('删除这条运行记录？')) return;
+  const d=await api('/api/runs/delete',{name:project, id});
+  if(d.ok){ toast('已删除'); loadRuns(project); } else toast('删除失败: '+(d.error||''));
 }
 async function startRun(){
   const project=document.getElementById('runProject').value;
@@ -993,7 +1445,7 @@ async function startRun(){
     continue_last:document.getElementById('runContinue').checked};
   const d=await api('/api/run/start', body);
   if(!d.ok) return toast('启动失败: '+(d.error||''));
-  runJobId=d.job_id; runBuf=''; runToolCount=0;
+  runJobId=d.job_id; runBuf=''; runToolCount=0; runUsage={}; runSecs=null; runStartTime=Date.now(); runToolDropped=0;
   document.getElementById('runTools').textContent='';
   document.getElementById('runBtn').disabled=true;
   document.getElementById('runCancelBtn').disabled=false;
@@ -1004,16 +1456,17 @@ async function startRun(){
   runES.onmessage=e=>{
     let m; try{ m=JSON.parse(e.data); }catch{ return; }
     if(m.type==='text'){ runBuf+=m.text; if(runBuf.length>600000) runBuf=runBuf.slice(-600000); }
-    else if(m.type==='tool'){ runToolCount++;
-      if(runToolCount<=50){ const div=el('div'); div.textContent='工具: '+m.text; document.getElementById('runTools').append(div); } }
-    else if(m.type==='log'){ const div=el('div'); div.textContent=m.text; document.getElementById('runTools').append(div); }
-    else if(m.type==='done'){ runFlush(); clearInterval(runTimer);
+    else if(m.type==='tool'){ updateToolRow(m.index, m.item||{name:m.text||'工具', status:'running'}); }
+    else if(m.type==='log'){ appendToolLine(m.text||''); }
+    else if(m.type==='done'){ clearInterval(runTimer);
+      runUsage=m.usage||{}; runSecs=Math.round((Date.now()-runStartTime)/100)/10;
+      loadUsageTotal(project); loadRuns(project); runFlush();
       let meta='已结束: '+m.status;
       if(m.error) meta+=' · '+m.error;
       if(m.conversation_id) meta+=' · 会话 '+m.conversation_id;
       if(m.dropped) meta+=' · 服务端丢弃 '+m.dropped+' 字符';
-      if(m.usage&&m.usage.total_tokens) meta+=' · '+m.usage.total_tokens+' tokens';
-      document.getElementById('runMeta').textContent=meta;
+      const tail=runMetaText().split('\\n').slice(1).join('\\n');
+      document.getElementById('runMeta').textContent=meta+(tail?'\\n'+tail:'');
       document.getElementById('runBtn').disabled=false;
       document.getElementById('runCancelBtn').disabled=true; runES.close(); }
   };
@@ -1024,7 +1477,7 @@ document.getElementById('runCancelBtn').addEventListener('click',async()=>{
   if(!runJobId) return; await api('/api/run/cancel',{job_id:runJobId});
   document.getElementById('runCancelBtn').disabled=true; });
 document.getElementById('runClearBtn').addEventListener('click',()=>{
-  runBuf=''; document.getElementById('runOut').textContent=''; document.getElementById('runTools').textContent='';
+  runBuf=''; runToolDropped=0; document.getElementById('runOut').textContent=''; document.getElementById('runTools').textContent='';
   document.getElementById('runMeta').textContent='已清空（只清显示，不影响正在跑的作业）'; });
 document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
 async function loadProjects(){
@@ -1198,6 +1651,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **load_preset(name)})
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, 400)
+        elif parsed.path == "/api/usage":
+            name = parse_qs(parsed.query).get("name", [""])[0]
+            try:
+                self._send_json({"ok": True, **load_usage(name)})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+        elif parsed.path == "/api/runs":
+            name = parse_qs(parsed.query).get("name", [""])[0]
+            try:
+                self._send_json({"ok": True, "runs": load_runs(name)})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
         elif parsed.path.startswith("/api/run/") and parsed.path.endswith("/stream"):
             job_id = parsed.path[len("/api/run/"):-len("/stream")]
             with _jobs_lock:
@@ -1232,11 +1697,9 @@ class Handler(BaseHTTPRequestHandler):
                 job = _jobs.get(job_id)
             if not job:
                 return self._send_json({"ok": False, "error": "作业不存在"}, 404)
-            self._send_json({"ok": True, "job_id": job.id, "project": job.project,
-                             "status": job.status, "error": job.error,
-                             "conversation_id": job.conversation_id, "usage": job.usage,
-                             "chars": job._out_len, "dropped": job.dropped,
-                             "output": job.text()[-200000:]})
+            snap = job.snapshot()
+            snap["output"] = job.text()[-200000:]
+            self._send_json({"ok": True, **snap})
         else:
             self._send_json({"ok": False, "error": "不存在的接口"}, 404)
 
@@ -1294,6 +1757,14 @@ class Handler(BaseHTTPRequestHandler):
             # 以下接口共用一个项目名
             name = validate_name(body.get("name", ""))
             target = os.path.join(PROJECTS_DIR, name)
+            if self.path == "/api/runs/delete":
+                rid = str(body.get("id") or "")
+                if not re.match(r"^[0-9a-fA-F]{1,32}$", rid):
+                    return self._send_json({"ok": False, "error": "非法记录 id"}, 400)
+                return self._send_json({"ok": True, "deleted": delete_run_record(name, rid)})
+            if self.path == "/api/runs/clear":
+                clear_run_records(name)
+                return self._send_json({"ok": True})
             if self.path == "/api/create":
                 if os.path.exists(target):
                     return self._send_json({"ok": False, "error": "项目已存在"}, 400)

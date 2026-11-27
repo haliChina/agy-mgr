@@ -1,4 +1,4 @@
-# agy-mgr 修复版 v2（Web 运行页）
+# agy-mgr 修复版 v3（用量统计 / 运行记录 / 工具时间线）
 
 来源：Gemini 分享链接 `share.gemini.google/hhTnfegcpn2M` 里的最终版两段脚本，重写后交付。
 文件：`agy-mgr`（Python 管理器 + Web 面板）、`agy`（启动器）、`install.sh`（安装脚本）。
@@ -94,3 +94,47 @@ agy demo           # 进入 ~/projects/demo
 - 模型列表依赖 `agy models`，该命令在不同版本输出格式不同，解析失败时 UI 会提示手动填
 - `stream-json` 的 `result.response` 与 `text_delta` 可能重复，本程序以 delta 为准，delta 为 0 时才补 response
 - 运行页不能替代 TUI 里的 `/mcp`、`/skills`、`/config` 等交互面板，那些仍需进终端
+
+## v3 新增（2026-11-27）：用量统计、运行记录、工具调用时间线
+
+### A. 用量统计
+
+- 从 `stream-json` 的 `step_update` / `result` 事件里取 `usage`，做防御性归一化：输入认 `input_tokens` / `inputTokens` / `prompt_tokens` / `input`，输出认 `output_tokens` / `outputTokens` / `completion_tokens` / `output`，缓存认 `cached_tokens` / `cachedTokens` / `cache_read_input_tokens` / `cacheRead` / `cache_read`，总量认 `total_tokens` / `totalTokens` / `total`；缺失按 0 计，数字字符串会被解析（如 `"1200"`→1200），只有非数字字符串、负数、布尔、NaN/inf 按 0 计
+- 口径策略（v3.1）：运行中同时维护 usage_max（每字段历史最大值）与 usage_sum（各事件上报值直接求和）；结束时按优先级定最终值：(1) result 事件自带 usage 且各字段都不小于 result 到达前见过的最大值（符合“最终累计值”的样子）→ 以 result 为准；(2) 任一字段出现过回落（后值 < 前值）→ 用 usage_sum；(3) 否则用 usage_max。直播显示在 result 到达前用 usage_max，到达后切到最终值；累计文件只写最终值
+- 运行页 meta 行显示两行：本次（输入 X · 输出 Y · 缓存 Z · 耗时 Ts）和累计（输入 X · 输出 Y · 缓存 Z · 共 N 次），数字千分位
+- 每项目累计存 `~/projects/<项目>/.agy-mgr-usage.json`：`{input, output, cached, runs, updated_at}`，运行结束（done / error / cancelled 都算一次）后累加落盘；`GET /api/usage?name=…` 查询
+
+### B. 运行记录
+
+- 每次运行结束写一条记录到 `~/projects/<项目>/.agy-mgr-runs.json`（JSON 数组，最新在前，上限 50 条，超了丢最旧的）
+- 记录字段：`id`（8 位 hex）、`started_at` / `ended_at`、`duration_ms`、`model` / `effort` / `mode`、`status`（done / error / cancelled / timeout）、`prompt`（截断 2000 字符）、`response`（截断 8000 字符）、`usage`（本次归一化后）、`tools`（`[{name, duration_ms}]`）、`conversation_id`
+- 写文件是原子操作（写临时文件再 rename）；损坏的 JSON 读到时按空列表处理，不会让一次运行失败
+- 路由：`GET /api/runs?name=…`、`POST /api/runs/delete`（`{name, id}`）、`POST /api/runs/clear`（`{name}`），name 校验复用项目名白名单
+- 前端：运行视图控制台下方“运行记录”区，共用项目选择框；每条显示时间、模型、状态徽标、用量行、prompt 摘要，response 用 `<details>` 展开；“续聊”把该记录的 `conversation_id` 写回项目预设并勾选“继续上次会话”，“删除”删一条；运行结束和切换项目时自动刷新
+
+### C. 工具调用时间线
+
+- 后端 job 维护 tools 列表，每项 `{name, status: running|done, duration_ms, detail}`（`tool_info` 字符串化后截断 500 字符）
+- `step_update` 解析：带 `tool_name` / `tool_info` 时，没有同名 running 项就新建 running 项；`state` 含 completed / done / success / finished（大小写不敏感）时把同名 running 项标为 done 并算耗时；新工具开始时把之前未结束的 running 项标为 done；`result` 到达或作业结束时把所有 running 项收尾为 done
+- SSE 增加 `tool` 事件，带更新后的单项和它在列表里的 `index`，前端按 index 原地更新，不追加重复行；DOM 最多保留 50 行，超了丢最旧的并在顶部注明
+- 取消时工具项也会被收尾（`cancel_requested` 归一化：点过取消后，run 线程后到的 error / timeout finish 一律归为 cancelled，不会把记录翻回 error）
+
+### v3 实测（2026-11-27，Muse VM，fake-agy）
+
+- API 级 56 项全过：usage 三种键名写法（snake / camel / prompt_tokens+cache_read_input_tokens）各跑一次，done 事件和状态查询的 usage 全部归一化正确，累计落盘三轮后为输入 4,000 · 输出 1,000 · 缓存 550 · 共 3 次；运行记录写入/列表/删除/删不存在的 id / 非法 id 400 / 损坏文件按空处理且后续运行照常写记录/清空；取消慢作业后状态 cancelled、进行中的 read_file 被收尾为 done（459ms）、记录为 cancelled、累计 runs +1、无 fake-agy 进程残留；50 条上限直接测模块：写 55 条后剩 50 条，最新在前；归一化边界（非数字字符串/负数/None/布尔/NaN/inf/非 dict）按 0 计，数字字符串 `"1200"` 解析为 1200
+- 回归：models 4 个、preset 保存、HUGE 20000 行（服务端存 524288 字符、丢弃 364602 字符、done）、注入提示 `hi"; touch /tmp/pwned-run3` 未执行
+- 前端（served 页面抽 JS `node --check` + jsdom）：零 JS 错误；运行记录渲染 2 条（用量千分位、状态徽标、`<details>` 回复、续聊/删除按钮）；点“续聊”调了 `/api/preset/save` 并勾选继续上次会话；点“删除”调了 `/api/runs/delete`；模拟 tool 事件：同 index 重复更新不产生重复行，read_file 进行中→完成（12 毫秒），done 后 meta 显示本次/累计两行
+
+### v3 已知局限
+
+- usage 口径按 v3.1 策略自动判定（result 权威 / 回落则求和 / 否则取最大）；残留歧义：若某版本混用两种口径（如累计步进后 result 只报最后一轮的量），会被判定为增量而求和，可能高估；result 字段缺失时按回落与否取 sum 或 max 补齐
+- 工具 duration 在事件间隔小于 1ms 时显示 0 毫秒（fake-agy 实测如此，真机上一般是几十毫秒以上）
+- 工具时间线 DOM 上限 50 行是按行数计，log 行也占名额
+
+## v3.1 修复（2026-11-27）：对抗审查抓出的 3 个 blocker + 4 条建议
+
+- **B1 并发落盘竞态**：`_accumulate_usage` / `_upsert_run_record` 原先无锁读-改-写，3 线程并发只剩 1 份。现用量文件与运行记录文件的所有读写（累加/upsert/删除/清空/读）共用同一把 `_persist_lock`（RLock），读-改-写全程持锁；clear 与 finish 的写盘走同一把锁，TOCTOU 一并堵住。复验（模块级 3 线程 barrier）：并发累加后 input 300 / runs 3，并发 upsert 后 3 条记录都在
+- **B2 usage 口径**：旧实现按字段取最大值合并，增量口径下会低估（fake-agy2 三步 100/200/150 只得 200）。现按上文口径策略：同时维护 usage_max 与 usage_sum，结束时 result 一致则权威、回落则求和、否则取最大；直播 result 前用 max、到达后切最终值；累计文件只写最终值。复验（HTTP 级 fake-agy2）：增量三步 done usage 为 input 450 / output 60，累计文件 input 450 / output 60 / runs 1；累计口径（100→300→450）仍取最大 450；result 更大时（如 500）优先，累计文件两轮后为 950 / 95 / runs 2
+- **B3 只有 completion 的工具丢失**：`note_tool(done=True)` 找不到同名 running 项时直接 return。现新建一条已完成项（started_at 与结束时间相同、duration_ms 0、detail 照常截断 500 字符），正常发 SSE tool 事件、进快照、进记录。复验（HTTP 级 fake-agy2）：单 completion 事件（bash）有 SSE tool 事件、快照 tools 有 bash、记录 tools 有 bash
+- **建议**：`GET /api/usage` / `/api/runs` 非法项目名改回 400（与 /api/preset 一致，`load_usage` / `load_runs` 不再吞 validate_name 的 ValueError，损坏文件仍按零值/空列表处理）；README 修正归一化表述（数字字符串会被解析）；`updateToolRow` 对已被 cap 丢弃的 index 的迟到更新直接跳过，不重建行打乱顺序（jsdom 复验：57 条工具事件后 50 行，idx 0 的迟到更新后仍 50 行、首行仍为 tool7，idx 56 的正常更新仍可完成）；clear/delete 与 finish 的写盘走同一把锁（见 B1）
+- **实现说明**：usage_sum 取各事件上报值直接求和，而非字面 delta=max(0, 当前-上次)——按字面式子算 fake-agy2 三步只得 100+100+0=200，与审查要求的真实合计 450 矛盾；直接求和才是增量语义，累计语义由 usage_max 覆盖
